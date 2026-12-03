@@ -42,7 +42,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue   # for DPAPI ProtectedData
 
 # CI replaces 'DEV' with the release tag (e.g. 2.0.0) at publish time.
-$ScriptVersion = '2.13.0'
+$ScriptVersion = '2.14.0'
 
 # Self-signed code-signing thumbprints trusted for self-updates (array = rotation overlap).
 # Enforced by THIS running script before any atomic replace; never relax via config/manifest.
@@ -525,18 +525,38 @@ function Compare-SemVer {
 }
 
 function Invoke-WithRetry {
+    # Run $ScriptBlock, retrying a failure with exponential back-off, $MaxRetries attempts in all.
+    # -StopRetryIf (optional, issue #160) is a predicate called with the caught ErrorRecord as its one
+    # argument; when it returns $true the error is FINAL and is rethrown at once, skipping the remaining
+    # attempts. It exists for a verdict that retrying cannot change and that costs something to repeat:
+    # Let's Encrypt's NXDOMAIN on an _acme-challenge name burns one of its 5 failed validations per
+    # hostname per hour on every attempt. A predicate that itself throws counts as $false (retry as
+    # before), and without one the behaviour is unchanged. SHARED VERBATIM across all three scripts.
     param(
         [Parameter(Mandatory)][ScriptBlock] $ScriptBlock,
         [int] $MaxRetries = 3,
         [int] $InitialDelaySeconds = 3,
-        [string] $OperationName = 'Operation'
+        [string] $OperationName = 'Operation',
+        [ScriptBlock] $StopRetryIf
     )
     $attempt = 1; $delay = $InitialDelaySeconds
     while ($true) {
         try { return & $ScriptBlock }
         catch {
             if ($attempt -ge $MaxRetries) { throw }
-            Write-Log "$OperationName attempt $attempt failed: $($_.Exception.Message). Retrying in ${delay}s..." -Level WARNING
+            $failure = $_
+            $final = $false
+            if ($StopRetryIf) {
+                # The LAST value the predicate emits decides: [bool] of a multi-value output (even two
+                # $false) would read as $true. @() keeps a single value indexable on 5.1.
+                try { $verdict = @(& $StopRetryIf $failure); $final = ($verdict.Count -gt 0) -and ($verdict[-1] -eq $true) }
+                catch { $final = $false }
+            }
+            if ($final) {
+                Write-Log "$OperationName attempt $attempt failed: $($failure.Exception.Message). Not retrying: retrying cannot change this error." -Level WARNING
+                throw $failure
+            }
+            Write-Log "$OperationName attempt $attempt failed: $($failure.Exception.Message). Retrying in ${delay}s..." -Level WARNING
             Start-Sleep -Seconds $delay
             $delay *= 2; $attempt++
         }
@@ -1149,6 +1169,88 @@ function Get-DnsAliasArray {
         $aliases += $alias
     }
     return $aliases
+}
+
+function Get-MissingChallengeName {
+    # Issue #160. The _acme-challenge name Let's Encrypt reported NXDOMAIN for, read from a failed issuance
+    # (an ErrorRecord, an exception or a message string; inner exceptions and ErrorDetails included),
+    # lower-cased without a trailing dot - or $null for any other error. The text is Let's Encrypt's, so it
+    # is English on every box ("DNS problem: NXDOMAIN looking up TXT for _acme-challenge.<name> - check
+    # that a DNS record exists for this domain"), and Posh-ACME prefixes it ("Authorization invalid for
+    # <name>: ..."), hence the unanchored match. NXDOMAIN only, on purpose: a SERVFAIL, a timeout or "No TXT
+    # record found" can be transient (propagation, a flaky nameserver) and keep their retries. Only Let's
+    # Encrypt's verdict drives this - never a local lookup, which split-horizon DNS and blocked public
+    # resolvers make unreliable. Never throws. SHARED VERBATIM (renewal + creator).
+    param([AllowNull()][object] $ErrorObject)
+    if ($null -eq $ErrorObject) { return $null }
+    $texts = @()
+    $ex = $null
+    if ($ErrorObject -is [System.Management.Automation.ErrorRecord]) {
+        if ($ErrorObject.ErrorDetails -and $ErrorObject.ErrorDetails.Message) { $texts += [string]$ErrorObject.ErrorDetails.Message }
+        $ex = $ErrorObject.Exception
+    }
+    elseif ($ErrorObject -is [System.Exception]) { $ex = $ErrorObject }
+    else { $texts += [string]$ErrorObject }
+    while ($ex) { $texts += [string]$ex.Message; $ex = $ex.InnerException }
+    foreach ($t in $texts) {
+        if ($t -match '(?i)NXDOMAIN looking up TXT for (_acme-challenge(?:\.[a-z0-9-]+)+)') { return $Matches[1].ToLowerInvariant() }
+    }
+    return $null
+}
+
+function Get-MissingChallengeRecordFix {
+    # Issue #160. One actionable message - for the log, the Teams card and telemetry - when Let's Encrypt's
+    # resolvers got NXDOMAIN for $ChallengeName (from Get-MissingChallengeName). The target T is the alias
+    # the issuance used for THAT name: $Domains and $DnsAliases as handed to Posh-ACME, read the way
+    # Posh-ACME reads them (one per name in order, the LAST alias repeated for names beyond the list, so a
+    # single alias covers every name); an empty entry, or no list, means the computed default
+    # _acme-challenge.<zone>.certval.no of the matching name - the record the creator tells the customer
+    # to create. A wildcard shares its base name's record (Get-AcmeChallengeDomain) but its zone comes
+    # from the wildcard name itself. ONE advisory lookup (Get-ChallengeCnameTarget, never throws) picks the
+    # wording, never the decision: when this server already sees the CNAME pointing at T, telling the
+    # operator to create it would be wrong - either public DNS differs (split-horizon) or the TXT at T was
+    # not yet visible to Let's Encrypt (a slow publish also reads as NXDOMAIN). The text does not claim
+    # the request was not retried: on the last attempt the stop predicate is never consulted.
+    # Never throws. SHARED VERBATIM (renewal + creator).
+    param(
+        [Parameter(Mandatory)][string] $ChallengeName,
+        [string[]] $Domains,
+        [string[]] $DnsAliases
+    )
+    $challenge = $ChallengeName.Trim().TrimEnd('.').ToLowerInvariant()
+    $names   = @($Domains | Where-Object { $_ })
+    $aliases = @($DnsAliases)   # NOT filtered: an empty entry must keep its index
+    $alias = $null; $matchedName = $null
+    for ($i = 0; $i -lt $names.Count; $i++) {
+        if ((Get-AcmeChallengeDomain -Domain ([string]$names[$i])).ToLowerInvariant() -ne $challenge) { continue }
+        $matchedName = [string]$names[$i]
+        if ($aliases.Count -gt 0) {
+            $candidate = if ($i -lt $aliases.Count) { $aliases[$i] } else { $aliases[-1] }
+            if (-not [string]::IsNullOrWhiteSpace([string]$candidate)) { $alias = [string]$candidate }
+        }
+        break
+    }
+    if (-not $alias) {
+        $zoneOf = if ($matchedName) { $matchedName } else { $challenge -replace '^_acme-challenge\.', '' }
+        try { $alias = Get-AcmeChallengeDomain -Domain "$(Get-DomainSuffix -FQDN $zoneOf).certval.no" }
+        catch { $alias = $null }
+    }
+    $target = if ($alias) { $alias.Trim().TrimEnd('.').ToLowerInvariant() } else { 'the certval.no record Create-New-Cert.ps1 prints' }
+    $live = $null
+    try { $live = Get-ChallengeCnameTarget -Domain ($challenge -replace '^_acme-challenge\.', '') }
+    catch { $live = $null }
+    $head = "Let's Encrypt's resolvers got NXDOMAIN for $challenge."
+    if ($live -and $alias -and $live -eq $target) {
+        return ("$head This server already sees CNAME $challenge -> $target, so either public DNS differs " +
+            "(split-horizon DNS) or the TXT record at $target was not yet visible to Let's Encrypt. Check from a " +
+            "machine that can reach public DNS (nslookup -type=CNAME $challenge 8.8.8.8); if it is correct there, run again.")
+    }
+    if ($live) {
+        return ("$head This server sees CNAME $challenge -> $live, but issuance used $target. " +
+            "In PUBLIC DNS make it CNAME $challenge -> $target.")
+    }
+    return ("$head Create it in PUBLIC DNS: CNAME $challenge -> $target " +
+        '(a CNAME on the parent domain does not cover this name).')
 }
 
 function Get-StoreCertificateForDomain {
@@ -2981,8 +3083,22 @@ function New-Certificate {
         AcceptTOS  = $true
         Force      = $true
     }
-    $cert = Invoke-WithRetry -OperationName "Certificate request for $mainDomain" -MaxRetries 3 -InitialDelaySeconds 10 -ScriptBlock {
-        New-PACertificate @poshParams
+    # Let's Encrypt's NXDOMAIN on an _acme-challenge name is final: stop at once and name the record to
+    # create, instead of two more failed validations against its hourly limit (issue #160). The DNS
+    # pre-check above can pass on internal (split-horizon) DNS while the public record is missing, so this
+    # is the only place the creator learns it. The fix becomes the exception message the caller logs.
+    try {
+        $cert = Invoke-WithRetry -OperationName "Certificate request for $mainDomain" -MaxRetries 3 -InitialDelaySeconds 10 `
+            -StopRetryIf { param($e) [bool](Get-MissingChallengeName -ErrorObject $e) } -ScriptBlock {
+            New-PACertificate @poshParams
+        }
+    }
+    catch {
+        $issueError = $_
+        $challenge = Get-MissingChallengeName -ErrorObject $issueError
+        if (-not $challenge) { throw $issueError }
+        $fix = Get-MissingChallengeRecordFix -ChallengeName $challenge -Domains $AllDomains -DnsAliases $dnsAliasArray
+        throw [System.Exception]::new($fix, $issueError.Exception)
     }
     Write-Log "Certificate issued: subject=$($cert.Subject) thumbprint=$($cert.Thumbprint) expires=$($cert.NotAfter)" -Level SUCCESS
 
@@ -4256,8 +4372,8 @@ exit $exitCode
 # SIG # Begin signature block
 # MIIeDwYJKoZIhvcNAQcCoIIeADCCHfwCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDY6DZF/n4olWdb
-# QEuy1eY8Vado2wD7s6Wje1fqgBWgbqCCF6gwggRqMIIC0qADAgECAhA9a+7a4tnR
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCiFILnmUzghRln
+# uyAsP50KoImyGSAxQSYYa5BRR+RUQaCCF6gwggRqMIIC0qADAgECAhA9a+7a4tnR
 # tULR4ioNgMJCMA0GCSqGSIb3DQEBCwUAME0xCzAJBgNVBAYTAk5PMREwDwYDVQQK
 # DAhJdGVhbSBBUzErMCkGA1UEAwwiSXRlYW0gQVMgQ2VydC1SZW5ld2FsIENvZGUg
 # U2lnbmluZzAeFw0yNjA2MDQxMTQyMTJaFw0zNjA2MDQxMTUyMTJaME0xCzAJBgNV
@@ -4388,31 +4504,31 @@ exit $exitCode
 # bSBBUyBDZXJ0LVJlbmV3YWwgQ29kZSBTaWduaW5nAhA9a+7a4tnRtULR4ioNgMJC
 # MA0GCWCGSAFlAwQCAQUAoIGEMBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJ
 # KoZIhvcNAQkDMQwGCisGAQQBgjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQB
-# gjcCARUwLwYJKoZIhvcNAQkEMSIEICnjbB+xyLMfyLgarr/lMGTPE+1hrFs8fAVZ
-# UjtTQ/pUMA0GCSqGSIb3DQEBAQUABIIBgEkJUQT4X/UhGvl/4s+QybJb7ZRlmvpG
-# KuIXGmLv8K/PJYqIgLud0jZY0hBobDRY7rwhiTAy8gODzVu1J9109jFY4clsziXe
-# 9Sl5NyAYxn8/oDipN2jCudut20IHJ/FVvZxvYv6vPtgYiqshbcHKDc6CDf2qD40j
-# yjq2EwFGExVNbbiRmLFATfvLSulYVhOMukTFh8gHMbkpB4e/OXMY8z/nD9sjwSwZ
-# Id1Sw40V9KZNnMLgU87gU34RvAJPFIcNe8gHV1jcjngWv9avbp96vGOiT9ENr1dP
-# BV5gLK0ezuapmJxy7FylvqM9hLpOVvEAuS2TZBr3EfmSb8VBtGen9eActkHWcL07
-# ZVjS94eZ5QSPpEGpNnJVltBGdXO7vb+MgAicQeKRsXQU51lXrqtR1DHWEV7tRPgF
-# PaZg8qme03zzOg/PElvkxlPphayQz9ux33mjKOFevzcWLMmkcZQ136JHN5spFFRY
-# O75hrezbEoZPEGn/AredkamfCRJF1yg+maGCAyYwggMiBgkqhkiG9w0BCQYxggMT
+# gjcCARUwLwYJKoZIhvcNAQkEMSIEICZ+qA/agTLzo9Wgg1paVdyDOj8+Qiq6Mu2k
+# zGfvN3gXMA0GCSqGSIb3DQEBAQUABIIBgBakpWjSCbUBinWc4ne7YLeWg4HUFF+9
+# e0xMaBfahQ5MY7H2tAQ8zSMnz69im3p+HsRXTmzEIbfrkhQOiW/zO/+S+8oABIbf
+# staJ3fbuN5izSjfrGDI4slkMO7FfKwII/VaxMMvkOtOBLoYa0fAL9i6/oQryg2fl
+# Lpr2MjP8vi1fcQijbytt1WbZMbNz7j4PozjR8QpvGmsNxcViGe3I2pbq7oMR4jIU
+# q0lXOV14mSR5qAqEzkwx9fXXSxXgll/1hpZYEL7xG9Zog20XGDSYJVdpcXY6z0F9
+# i2uprCc4lxud6fgb88uzFyzuQnBMeL8Xh1Bx5q0VemFzr1+83iIkcR1EIeNekAgk
+# galwxs4KEQuhPdJERqPVIgQVlrNPdU6eOVdccUveAzGZD+Pa3Sh1q7LyZAMnb4YU
+# zQmO1hTR5LRzIoO9WRXvEuV+cDgrPkFVxfwX5sQo1RITpI8tHBbverCZMrDU2nrG
+# Zv9CTo5NQvi5FcjXhs13Qps3CwR/J67ZhqGCAyYwggMiBgkqhkiG9w0BCQYxggMT
 # MIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5j
 # LjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNB
 # NDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUwDQYJYIZIAWUD
 # BAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqGSIb3DQEJBTEP
-# Fw0yNjEwMjcxNTA0MzBaMC8GCSqGSIb3DQEJBDEiBCBfrGQhTdgNyXZVLCUS4NBu
-# wonRjbXLwtOgVvKOgCS7pTANBgkqhkiG9w0BAQEFAASCAgB32neXQSrTZ/1+jM76
-# 8ePodA2Vp29X78f9xLjopi4sw7TkeyH1e4do03y82pCX6CwXin6aH+mzMeRIWi8/
-# 52x7d7v9qu/D8lpMcqn8HzCXwO7rp/Q4AOdJpvQkjxmG1KJxlkzEoxByU2ZTfiPv
-# 5SZwgZJKdUifk6IARB948uoLksg5nx5n3RcdHh66EnZCJTP8hvxAoE3o7uHv1H3E
-# YVQQc7qDc1No6hToX+mnw3ew8FzGxfdYSDBiBTw/Ti2CTP5yTQGQiGP2FrSNmNZh
-# oXbjdxchnnXKD5FiMM9ptNnBd451Ei5ETo324qpssYNloXeL/xZgWMgPMkdBhF83
-# EzvtvCL60MG+H4ZWjSLzLkSSdmqBHYFUrthlm0OSAh7PaXF/yC3bwkCGg3F4Oyq/
-# AGEmqem0iM66zm993Yi/9xsbQxgYOlgJFpHfsE840k9lRYw0Vvcke2s8nOF2dsVf
-# 190tGiXKFSqu60/no9ISn8VM4V3zXY6qkl9oRW6rPm1oOQ3YDa5RS2ewlYR++Sb1
-# 8Za4MN65JEb8cD5A4vFO9e4cL6WhY9ttVroTsBcf+bvAG44sHty6a/6Kyyrn7jiH
-# oYwLSyDD8PX03/YPiaE+jLhs2SMGJNVfG45+axizp4uCsNB0WmWCeqSjn41l6Ay0
-# UyXNbeyWKaEhGOafZ0NKxFFLtg==
+# Fw0yNjEyMDMxMDIzNDlaMC8GCSqGSIb3DQEJBDEiBCD9HKq+0pOFSxyvrIjA/J8R
+# VJxC1J7YrUbqwYlwIIAbATANBgkqhkiG9w0BAQEFAASCAgAu5p4gOOLc8wlklOgu
+# dZqPx2C5a5Ukmw18La3kCaC4AJFNEQY0tr0vOGYZdMsNE3ifQ3fjnzBJPj6PdRs3
+# SMMU48C12F4MBCaUHLL+dx3uZjf5tlvdAwAd3BNO5zXWx/nb03trZ0R9duSmEdUB
+# cfU11b9kO3RhgI1T7KKYOYJZOq5hK0RbYyFuXwxJAeXDUZZhRU8gHcEgvzdp56of
+# u1WkvjX5FSgLvr3CEUu4AC3EYiPvxnOTGGd119OdOfNdQYLcNy63WKHmWmfWmk9N
+# GZb/wypi4p0CcYCAMp3VIJAFJXLJj6zSLaZHPgXvYWLhfM6W8VdpkDR4OUNhPSyU
+# C2NiggB0VAfj/MO5QiRVsTwOODkfFiMgktM/yQm8pE7oS0UrGELRiEn1b7oHYg+7
+# Pdk5l8FuO4+4yvXZ0h5hinjRzz/xcSVTQRbL0798jK1P9j2MGu/CGtkTIpHJOptH
+# +BM3JdxM5cI+RQ9UV19v0VjM08p86d7gO317TRfSBPRgiPiCuHpQPEH2P9zUkQ6s
+# rz2rhA3hjaWNLfoRa9nbEVHs0Gt7atK6/awGNVdLD85opS6OIVgh8oYeKStTcb+i
+# c2l10ll3JukYuOnC+QqFfW8+IAkj5zbdvt43kW1mrGjemnLb0/ffX6cQiuoYPmZt
+# sMeyZwaAl6dfsc5wVhBKf9GAHA==
 # SIG # End signature block

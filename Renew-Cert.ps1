@@ -46,7 +46,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue   # for DPAPI ProtectedData
 
 # CI replaces 'DEV' with the release tag (e.g. 2.0.0) at publish time.
-$ScriptVersion = '2.13.0'
+$ScriptVersion = '2.14.0'
 
 # Self-signed code-signing thumbprints trusted for self-updates (array = rotation overlap).
 # Enforced by THIS running script before any atomic replace; never relax via config/manifest.
@@ -446,18 +446,38 @@ function Compare-SemVer {
 }
 
 function Invoke-WithRetry {
+    # Run $ScriptBlock, retrying a failure with exponential back-off, $MaxRetries attempts in all.
+    # -StopRetryIf (optional, issue #160) is a predicate called with the caught ErrorRecord as its one
+    # argument; when it returns $true the error is FINAL and is rethrown at once, skipping the remaining
+    # attempts. It exists for a verdict that retrying cannot change and that costs something to repeat:
+    # Let's Encrypt's NXDOMAIN on an _acme-challenge name burns one of its 5 failed validations per
+    # hostname per hour on every attempt. A predicate that itself throws counts as $false (retry as
+    # before), and without one the behaviour is unchanged. SHARED VERBATIM across all three scripts.
     param(
         [Parameter(Mandatory)][ScriptBlock] $ScriptBlock,
         [int] $MaxRetries = 3,
         [int] $InitialDelaySeconds = 3,
-        [string] $OperationName = 'Operation'
+        [string] $OperationName = 'Operation',
+        [ScriptBlock] $StopRetryIf
     )
     $attempt = 1; $delay = $InitialDelaySeconds
     while ($true) {
         try { return & $ScriptBlock }
         catch {
             if ($attempt -ge $MaxRetries) { throw }
-            Write-Log "$OperationName attempt $attempt failed: $($_.Exception.Message). Retrying in ${delay}s..." -Level WARNING
+            $failure = $_
+            $final = $false
+            if ($StopRetryIf) {
+                # The LAST value the predicate emits decides: [bool] of a multi-value output (even two
+                # $false) would read as $true. @() keeps a single value indexable on 5.1.
+                try { $verdict = @(& $StopRetryIf $failure); $final = ($verdict.Count -gt 0) -and ($verdict[-1] -eq $true) }
+                catch { $final = $false }
+            }
+            if ($final) {
+                Write-Log "$OperationName attempt $attempt failed: $($failure.Exception.Message). Not retrying: retrying cannot change this error." -Level WARNING
+                throw $failure
+            }
+            Write-Log "$OperationName attempt $attempt failed: $($failure.Exception.Message). Retrying in ${delay}s..." -Level WARNING
             Start-Sleep -Seconds $delay
             $delay *= 2; $attempt++
         }
@@ -1481,6 +1501,88 @@ function Get-DnsAliasArray {
     return $aliases
 }
 
+function Get-MissingChallengeName {
+    # Issue #160. The _acme-challenge name Let's Encrypt reported NXDOMAIN for, read from a failed issuance
+    # (an ErrorRecord, an exception or a message string; inner exceptions and ErrorDetails included),
+    # lower-cased without a trailing dot - or $null for any other error. The text is Let's Encrypt's, so it
+    # is English on every box ("DNS problem: NXDOMAIN looking up TXT for _acme-challenge.<name> - check
+    # that a DNS record exists for this domain"), and Posh-ACME prefixes it ("Authorization invalid for
+    # <name>: ..."), hence the unanchored match. NXDOMAIN only, on purpose: a SERVFAIL, a timeout or "No TXT
+    # record found" can be transient (propagation, a flaky nameserver) and keep their retries. Only Let's
+    # Encrypt's verdict drives this - never a local lookup, which split-horizon DNS and blocked public
+    # resolvers make unreliable. Never throws. SHARED VERBATIM (renewal + creator).
+    param([AllowNull()][object] $ErrorObject)
+    if ($null -eq $ErrorObject) { return $null }
+    $texts = @()
+    $ex = $null
+    if ($ErrorObject -is [System.Management.Automation.ErrorRecord]) {
+        if ($ErrorObject.ErrorDetails -and $ErrorObject.ErrorDetails.Message) { $texts += [string]$ErrorObject.ErrorDetails.Message }
+        $ex = $ErrorObject.Exception
+    }
+    elseif ($ErrorObject -is [System.Exception]) { $ex = $ErrorObject }
+    else { $texts += [string]$ErrorObject }
+    while ($ex) { $texts += [string]$ex.Message; $ex = $ex.InnerException }
+    foreach ($t in $texts) {
+        if ($t -match '(?i)NXDOMAIN looking up TXT for (_acme-challenge(?:\.[a-z0-9-]+)+)') { return $Matches[1].ToLowerInvariant() }
+    }
+    return $null
+}
+
+function Get-MissingChallengeRecordFix {
+    # Issue #160. One actionable message - for the log, the Teams card and telemetry - when Let's Encrypt's
+    # resolvers got NXDOMAIN for $ChallengeName (from Get-MissingChallengeName). The target T is the alias
+    # the issuance used for THAT name: $Domains and $DnsAliases as handed to Posh-ACME, read the way
+    # Posh-ACME reads them (one per name in order, the LAST alias repeated for names beyond the list, so a
+    # single alias covers every name); an empty entry, or no list, means the computed default
+    # _acme-challenge.<zone>.certval.no of the matching name - the record the creator tells the customer
+    # to create. A wildcard shares its base name's record (Get-AcmeChallengeDomain) but its zone comes
+    # from the wildcard name itself. ONE advisory lookup (Get-ChallengeCnameTarget, never throws) picks the
+    # wording, never the decision: when this server already sees the CNAME pointing at T, telling the
+    # operator to create it would be wrong - either public DNS differs (split-horizon) or the TXT at T was
+    # not yet visible to Let's Encrypt (a slow publish also reads as NXDOMAIN). The text does not claim
+    # the request was not retried: on the last attempt the stop predicate is never consulted.
+    # Never throws. SHARED VERBATIM (renewal + creator).
+    param(
+        [Parameter(Mandatory)][string] $ChallengeName,
+        [string[]] $Domains,
+        [string[]] $DnsAliases
+    )
+    $challenge = $ChallengeName.Trim().TrimEnd('.').ToLowerInvariant()
+    $names   = @($Domains | Where-Object { $_ })
+    $aliases = @($DnsAliases)   # NOT filtered: an empty entry must keep its index
+    $alias = $null; $matchedName = $null
+    for ($i = 0; $i -lt $names.Count; $i++) {
+        if ((Get-AcmeChallengeDomain -Domain ([string]$names[$i])).ToLowerInvariant() -ne $challenge) { continue }
+        $matchedName = [string]$names[$i]
+        if ($aliases.Count -gt 0) {
+            $candidate = if ($i -lt $aliases.Count) { $aliases[$i] } else { $aliases[-1] }
+            if (-not [string]::IsNullOrWhiteSpace([string]$candidate)) { $alias = [string]$candidate }
+        }
+        break
+    }
+    if (-not $alias) {
+        $zoneOf = if ($matchedName) { $matchedName } else { $challenge -replace '^_acme-challenge\.', '' }
+        try { $alias = Get-AcmeChallengeDomain -Domain "$(Get-DomainSuffix -FQDN $zoneOf).certval.no" }
+        catch { $alias = $null }
+    }
+    $target = if ($alias) { $alias.Trim().TrimEnd('.').ToLowerInvariant() } else { 'the certval.no record Create-New-Cert.ps1 prints' }
+    $live = $null
+    try { $live = Get-ChallengeCnameTarget -Domain ($challenge -replace '^_acme-challenge\.', '') }
+    catch { $live = $null }
+    $head = "Let's Encrypt's resolvers got NXDOMAIN for $challenge."
+    if ($live -and $alias -and $live -eq $target) {
+        return ("$head This server already sees CNAME $challenge -> $target, so either public DNS differs " +
+            "(split-horizon DNS) or the TXT record at $target was not yet visible to Let's Encrypt. Check from a " +
+            "machine that can reach public DNS (nslookup -type=CNAME $challenge 8.8.8.8); if it is correct there, run again.")
+    }
+    if ($live) {
+        return ("$head This server sees CNAME $challenge -> $live, but issuance used $target. " +
+            "In PUBLIC DNS make it CNAME $challenge -> $target.")
+    }
+    return ("$head Create it in PUBLIC DNS: CNAME $challenge -> $target " +
+        '(a CNAME on the parent domain does not cover this name).')
+}
+
 function Backup-CertConfig {
     # Snapshot the current cert-config.json before it is overwritten, so an admin can diff a save and see
     # what changed (and recover a prior version). Best-effort: writes to <CertRenewalPath>\config-backups\
@@ -1805,6 +1907,59 @@ function Repair-OrderDnsAlias {
     }
 }
 
+function Format-FailureDetail {
+    # Issue #160: the renewal summary row's ErrorDetail - "<domain>: <error>" per failure, joined with
+    # " | " - kept SHORT, as the column promises: each reason is capped at $PerReason characters and the
+    # whole value at $Total, each cut marked with "...". ASCII on purpose (5.1 reads a BOM-less script as
+    # ANSI). $null when there are no failures. Renewal-only. Never throws.
+    param(
+        [AllowNull()][object[]] $Failures,
+        [int] $PerReason = 300,
+        [int] $Total = 4000
+    )
+    $items = @($Failures | Where-Object { $_ })
+    if ($items.Count -eq 0) { return $null }
+    $parts = foreach ($f in $items) {
+        $text = "$($f.Domain): $($f.Error)"
+        if ($text.Length -gt $PerReason) { $text.Substring(0, $PerReason - 3) + '...' } else { $text }
+    }
+    $detail = @($parts) -join ' | '
+    if ($detail.Length -gt $Total) { $detail = $detail.Substring(0, $Total - 3) + '...' }
+    return $detail
+}
+
+function Get-OrderMissingChallengeFix {
+    # Issue #160, the Submit-Renewal path: when a renewal failed on Let's Encrypt's NXDOMAIN for an
+    # _acme-challenge name, the record to create, with the alias the SAVED ORDER uses for that name (the
+    # order is what Submit-Renewal issued from, after Repair-OrderDnsAlias); $null for any other error.
+    # Falls back to the configured names and the computed alias when the order cannot be read. Renewal-only
+    # (the self-heal and the creator hold their alias list in hand). Never throws.
+    param(
+        [Parameter(Mandatory)][string] $Domain,
+        [AllowNull()][object] $ErrorObject,
+        [string[]] $SANs
+    )
+    try {
+        $challenge = Get-MissingChallengeName -ErrorObject $ErrorObject
+        if (-not $challenge) { return $null }
+        $names   = @($Domain) + @($SANs | Where-Object { $_ })
+        $aliases = @()
+        try {
+            $order = Get-PAOrder -MainDomain $Domain -ErrorAction SilentlyContinue
+            if ($order -and $order.MainDomain) {
+                $names   = @([string]$order.MainDomain) + @($order.SANs | Where-Object { $_ })
+                $aliases = @($order.DnsAlias)   # unfiltered: an empty entry keeps its index
+            }
+        }
+        catch { Write-Log "  Could not read the saved order for ${Domain}: $($_.Exception.Message)" -Level DEBUG }
+        return (Get-MissingChallengeRecordFix -ChallengeName $challenge -Domains $names -DnsAliases $aliases)
+    }
+    catch {
+        Write-Log "  Could not build the DNS fix for ${Domain}: $($_.Exception.Message)" -Level DEBUG
+        return $null
+    }
+}
+
 function New-DomeneshopPluginArgs {
     # The Domeneshop plugin's arguments as Posh-ACME wants them, built from the shared secrets
     # (cert-secrets.json). The ONE place the renewal turns those secrets into plugin args: the self-heal
@@ -1982,8 +2137,22 @@ function Invoke-SelfHealCertificate {
         Force      = $true
     }
     if ($Secrets.Email) { $poshParams.Contact = $Secrets.Email }
-    $newCert = Invoke-WithRetry -OperationName "Self-heal issuance for $Domain" -MaxRetries 3 -InitialDelaySeconds 10 -ScriptBlock {
-        New-PACertificate @poshParams
+    # Let's Encrypt's NXDOMAIN on an _acme-challenge name is final: stop at once and say which record to
+    # create, instead of two more failed validations against its hourly limit (issue #160). The fix
+    # becomes the exception message, so the caller's failure record - the Teams card, telemetry - carries
+    # it; the original error stays attached as the inner exception.
+    try {
+        $newCert = Invoke-WithRetry -OperationName "Self-heal issuance for $Domain" -MaxRetries 3 -InitialDelaySeconds 10 `
+            -StopRetryIf { param($e) [bool](Get-MissingChallengeName -ErrorObject $e) } -ScriptBlock {
+            New-PACertificate @poshParams
+        }
+    }
+    catch {
+        $issueError = $_
+        $challenge = Get-MissingChallengeName -ErrorObject $issueError
+        if (-not $challenge) { throw $issueError }
+        $fix = Get-MissingChallengeRecordFix -ChallengeName $challenge -Domains $allDomains -DnsAliases $dnsAliasArray
+        throw [System.Exception]::new($fix, $issueError.Exception)
     }
     Write-Log "  New certificate issued: thumbprint=$($newCert.Thumbprint), expires=$($newCert.NotAfter)" -Level SUCCESS
 
@@ -3138,6 +3307,7 @@ function Invoke-RenewalCore {
             }
 
             $cert = Get-PACertificate -MainDomain $domain
+            $selfHealError = $null   # per domain: the reason a self-heal attempt failed, for the failure record
 
             # Self-heal: Posh-ACME lost track of the cert but config still has a thumbprint
             if (-not $cert -and $domainConfig.Thumbprint) {
@@ -3163,8 +3333,10 @@ function Invoke-RenewalCore {
                         }
                     }
                     catch {
-                        Write-Log "Self-heal failed for ${domain}: $($_.Exception.Message)" -Level ERROR
-                        # $cert stays $null -> falls through to the missing-certificate failure branch
+                        $selfHealError = $_.Exception.Message
+                        Write-Log "Self-heal failed for ${domain}: $selfHealError" -Level ERROR
+                        # $cert stays $null -> falls through to the missing-certificate failure branch,
+                        # which carries this message to the Teams card and telemetry (issue #160)
                     }
                 }
             }
@@ -3174,7 +3346,10 @@ function Invoke-RenewalCore {
                 $renewalFailures += @{
                     Domain       = $domain
                     Type         = if ($domainConfig.Type) { $domainConfig.Type } else { 'Unknown' }
-                    Error        = 'Certificate not found in Posh-ACME'
+                    # The real reason when a self-heal was attempted and failed (issue #160: the fixed
+                    # text used to hide Let's Encrypt's error from the operator); the fixed text when
+                    # there was no attempt (no thumbprint in the config, or -DryRun).
+                    Error        = if ($selfHealError) { "Self-heal failed: $selfHealError" } else { 'Certificate not found in Posh-ACME' }
                     ExpiryDate   = 'N/A'
                     DaysToExpiry = 'N/A'
                 }
@@ -3380,7 +3555,10 @@ function Invoke-RenewalCore {
                 # because it is null." Recover by retrying with -Force, which forwards to New-PACertificate
                 # -Force and creates a fresh order with new authorizations while preserving stored plugin
                 # args and DnsAlias.
-                Invoke-WithRetry -OperationName "Certificate renewal for $domain" -MaxRetries 3 -InitialDelaySeconds 10 -ScriptBlock {
+                # Let's Encrypt's NXDOMAIN on an _acme-challenge name is final, so it is not retried
+                # (issue #160): each attempt would burn one of its 5 failed validations per hostname per hour.
+                Invoke-WithRetry -OperationName "Certificate renewal for $domain" -MaxRetries 3 -InitialDelaySeconds 10 `
+                    -StopRetryIf { param($e) [bool](Get-MissingChallengeName -ErrorObject $e) } -ScriptBlock {
                     try { Submit-Renewal -MainDomain $domain -Force:$Force }
                     catch {
                         if ($_.Exception.Message -match 'AuthURLs|Authorization not found|No such authorization') {
@@ -3554,6 +3732,13 @@ function Invoke-RenewalCore {
             catch {
                 $errorMsg = $_.Exception.Message
                 Write-Log "Failed to renew certificate for ${domain}: $errorMsg" -Level ERROR
+                # A missing _acme-challenge record: name the record to create, in the log and on the
+                # failure record that feeds the Teams card and telemetry (issue #160).
+                $challengeFix = Get-OrderMissingChallengeFix -Domain $domain -ErrorObject $_ -SANs @($domainConfig.SANs)
+                if ($challengeFix) {
+                    Write-Log $challengeFix -Level ERROR
+                    $errorMsg = $challengeFix
+                }
                 $renewalFailures += @{
                     Domain       = $domain
                     Type         = $domainConfig.Type
@@ -3651,6 +3836,9 @@ function Invoke-RenewalCore {
         NextExpiryDomain = $nextExpiryDomain
         Certificates     = $certificates
         Message          = $message
+        # Why each failure failed, for the summary row's ErrorDetail column: the same text the Teams card
+        # shows (issue #160). Until then no renewal row carried a reason at all - only the domain list.
+        ErrorDetail      = Format-FailureDetail -Failures @($renewalFailures)
         RenewalEvents    = @($renewalEvents)   # discrete work-events, sent with the summary in one POST
     }
 }
@@ -3751,8 +3939,8 @@ exit $exitCode
 # SIG # Begin signature block
 # MIIeDwYJKoZIhvcNAQcCoIIeADCCHfwCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDgEhZAFHwfKbe1
-# cGahZBoKQrbMT2zQidG755gomx3rS6CCF6gwggRqMIIC0qADAgECAhA9a+7a4tnR
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBPbrMWNzw5CzOY
+# tI4mR97aUxGYYOEzSrlhS7kc2CGleKCCF6gwggRqMIIC0qADAgECAhA9a+7a4tnR
 # tULR4ioNgMJCMA0GCSqGSIb3DQEBCwUAME0xCzAJBgNVBAYTAk5PMREwDwYDVQQK
 # DAhJdGVhbSBBUzErMCkGA1UEAwwiSXRlYW0gQVMgQ2VydC1SZW5ld2FsIENvZGUg
 # U2lnbmluZzAeFw0yNjA2MDQxMTQyMTJaFw0zNjA2MDQxMTUyMTJaME0xCzAJBgNV
@@ -3883,31 +4071,31 @@ exit $exitCode
 # bSBBUyBDZXJ0LVJlbmV3YWwgQ29kZSBTaWduaW5nAhA9a+7a4tnRtULR4ioNgMJC
 # MA0GCWCGSAFlAwQCAQUAoIGEMBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJ
 # KoZIhvcNAQkDMQwGCisGAQQBgjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQB
-# gjcCARUwLwYJKoZIhvcNAQkEMSIEIBF7ucx6JrXpca2yxkwJq4YApP01OUTNFAWO
-# wtYjhq75MA0GCSqGSIb3DQEBAQUABIIBgI9hGKI/lICaFqE5wTAV2jvturagK9sB
-# zncvJDY21OXh6W04JwQNEpdukQ9zDck1jBEVg/3wKwcP6/Kr3d2KYxkV1NVT49bu
-# b4frRBQJ1lPujJBh4fSaG8XkznKxJXfZtN5KJki/7Y/+Z03v0Co0Yrw+iZnJkP6l
-# zRVs0ll96YpfrSVCR6lQgO+lB+DtS/CQbIxwp51jmknLQOuph2Kfs11qHb15/vMN
-# C6vgAO3oluspdEQaEdxnAJ/0dQ1lrAFYeXpnEE3+13J6+s+Cf+dgBnojZnvxfC6G
-# 8Ktd1sNqRi5eTTmige9C0oxoivi5i7R/XVYW4NWtFOoHd1Z+yUZ3iNLKhapNCEYB
-# LkcHiMYJLm/ibSaq+5iCrgQwfUI+CXyr+M6te76jtUEEEs+fD5rCbmi9sYPqf7xR
-# sQpILviwbNxVExL5EuyC8BLHl8/SuS4N0nGpY+qjbSz5djv78tOOlRYb3CDVQyCK
-# +xCHs14gRm9xB8urIgnkSqXXCJL9VUwn9qGCAyYwggMiBgkqhkiG9w0BCQYxggMT
+# gjcCARUwLwYJKoZIhvcNAQkEMSIEICKHIu0+nXQRutxuXxYwGrE1G0kLrqx6CJYt
+# U87v+hDwMA0GCSqGSIb3DQEBAQUABIIBgAC7uoRd1aKiu5327mXYmuTjqWY963er
+# CL8p5wni+9lsWMddhEAitXpxXFidlSCjfw269y5Rl3HGBokZ+SE3m8VcoO8IAyOG
+# +p2KcwJ3vH4r/RJBSvMEZ2Y4yY6zyaGkUVu4SifbjQ3YSFg+gZ69y9s5sjDKQJ9k
+# w84T5DHjSJb6h+GEGkNfwL+xWWXOijEUVdDwxDS00dEkGZPP0BSftNCdndDtj8Ii
+# cs1Vxi6SXBvD02tU3Rkd/17q7G5TKCKElwwnae63+lqqXHN/EcPI03IFHdU8x1gv
+# MMz7cUkAl3hE6Yfl5CUfWItb4x+uDQkiVAbPdJJ3HYirJ72/7Fv6qaZDj5mhpkFe
+# PWkCVbpStW03Ckm3dW/taqXzl/OEEZeqGmmLsJSHuxo+Saa24ulGEJP2nvl9eFW5
+# uGurIhS0VkAv3QjA/2iDc01FdsMyEd/DQf8QTv4S129rkz3YhbrubaPaKC3o24h1
+# HplTKWV92kyWPn1u8feRTtFOTRHr1QO4uaGCAyYwggMiBgkqhkiG9w0BCQYxggMT
 # MIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5j
 # LjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNB
 # NDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUwDQYJYIZIAWUD
 # BAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqGSIb3DQEJBTEP
-# Fw0yNjEwMjcxNTA0MzJaMC8GCSqGSIb3DQEJBDEiBCBoe8l33Ruf6bXqV0+RSotZ
-# vzu0IVJ+iLlo/GPHE4WeeTANBgkqhkiG9w0BAQEFAASCAgADl2/6HJBsVFN8pTpV
-# s9dtDSHkiMQZHQ0ZcEzAInakWF/vrrGEYR7tntxzhzXZ43QIpXJMmF4K/ovsl1Lj
-# pr+VjHZ0Bep639p7rML9HCA8Mc5/W4kNeQIheqrKLvhC1/jeOXeyeUBlxNTuUFrS
-# ycA48dLunhgSyRkFvIIYyDEFsdNVq5RkT9W2+aG29ABJc6FYKznOFsmIpX98adIO
-# GZs9eYUTHf3qAWp1DqNH8XAApJM4AI6DJl/IgtbTYvAejlivSUnqC/zv88ioSKfR
-# skthj9JnQq//I37Z4gl8ow6rZJpKIVgQX0M3Oszvz4pRT0+/w0mUzbNbSQoiH5BM
-# camjdnLQZDnXbVK1qCbHNEd78IkUj8nlMYoDZvCr5rNtvG0vLkdijIb+XxBC1YNG
-# a9qokxxtxuldyQ2FgrcrcLMhEa7FPgMjcmqeTnZEUyyOFzVp6gfPX3WEvvQyXuKD
-# jp3j4DP/HVxo9uu44jiLYNQWFGhWj832j1jAaRlusoaxpBoT2VxKW12XVdG5SeZ2
-# VVLUSHnqLX6xIDnm6KAvjSi3ZTF0vpVPZ3HqiTXdVwiOtKv/tsepv8wiPIZmt1GG
-# 6xdgZ4Rd9tUnSe2JyH4Qi6AyiJ+USLUulnMRsTu8dTR403UxEdcRAlf5hule2Qmf
-# nimIeyaAG34/ubWC/wJSUS80hA==
+# Fw0yNjEyMDMxMDIzNTBaMC8GCSqGSIb3DQEJBDEiBCAKf1BR9Eq1czAEusZpZ7n8
+# 5w9Jg8eWjEIuxiGVDMDMPTANBgkqhkiG9w0BAQEFAASCAgCiaA7+13uC5Is693Q8
+# m2s74irqMT5T4opKhcAvC44kAsniC/wlkq4ivznhLhg941Tb65Xl1h+k/XPIB6Ct
+# Bn4+8ytjEpvsX/mMYQQNgI6dXJcOSYWStPApNrhDOS9IoZyvJSALnjKn+WyR8d8c
+# RQ6K7/nMfUi12p3cesHxAe98C5GwK0kpHf84jbPH7BAn+L4zFyG1W9e39gChuMFD
+# 4kg0eUrni5dm1NvxgVUwFTYMLt0zf+Rk/+JYOusIi0SstJngquFCAG3SBuX7bg2e
+# f4ldgR8FquQsr9Vo71cUY0fxr+45lXKI0rMdxyshyMAFDAv8PW+xqiPbFrgR+a5J
+# UTZMtZQsByBzDRU/sgmRkuFiY02N8z5mPS77ieQgoENhaIu0+9u3odXqxhPByIj+
+# 8BnRe8R5UVRTVRbLisysZN6TAHnoIkTIaBwGfyfTlkZk7DDzgiMhLZ3u7LH26djE
+# KoFLXmxDe2T2RJOq6EjU2Cv1qkhbhT//5xLYi3JZSkGWh56gmiJqnAO2RaAPqmNJ
+# Q1Z1iG2RPqqzCkJZyuMmvbOjrohdVxYrAFlFOAtsu89lCpESnKlNuxV1Y+SQcZlJ
+# FDefrjxRUMh9Qk3yk/QDpdaHb4vBQJ8+ojHrgG9kWFqM5M0VTj9yTjH5g37ge+Ff
+# f0TgTSCQUvJFbMR7XkAtOUfcpA==
 # SIG # End signature block

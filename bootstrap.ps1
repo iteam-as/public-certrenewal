@@ -69,7 +69,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue   # for DPAPI ProtectedData
 
 # CI replaces 'DEV' with the release tag (e.g. 2.0.0) at publish time.
-$ScriptVersion = '2.13.0'
+$ScriptVersion = '2.14.0'
 
 # Self-signed code-signing thumbprints trusted for self-updates (array = rotation overlap).
 # Enforced by THIS running script before any atomic replace; never relax via config/manifest.
@@ -461,18 +461,38 @@ function Get-CertConfig {
 }
 
 function Invoke-WithRetry {
+    # Run $ScriptBlock, retrying a failure with exponential back-off, $MaxRetries attempts in all.
+    # -StopRetryIf (optional, issue #160) is a predicate called with the caught ErrorRecord as its one
+    # argument; when it returns $true the error is FINAL and is rethrown at once, skipping the remaining
+    # attempts. It exists for a verdict that retrying cannot change and that costs something to repeat:
+    # Let's Encrypt's NXDOMAIN on an _acme-challenge name burns one of its 5 failed validations per
+    # hostname per hour on every attempt. A predicate that itself throws counts as $false (retry as
+    # before), and without one the behaviour is unchanged. SHARED VERBATIM across all three scripts.
     param(
         [Parameter(Mandatory)][ScriptBlock] $ScriptBlock,
         [int] $MaxRetries = 3,
         [int] $InitialDelaySeconds = 3,
-        [string] $OperationName = 'Operation'
+        [string] $OperationName = 'Operation',
+        [ScriptBlock] $StopRetryIf
     )
     $attempt = 1; $delay = $InitialDelaySeconds
     while ($true) {
         try { return & $ScriptBlock }
         catch {
             if ($attempt -ge $MaxRetries) { throw }
-            Write-Log "$OperationName attempt $attempt failed: $($_.Exception.Message). Retrying in ${delay}s..." -Level WARNING
+            $failure = $_
+            $final = $false
+            if ($StopRetryIf) {
+                # The LAST value the predicate emits decides: [bool] of a multi-value output (even two
+                # $false) would read as $true. @() keeps a single value indexable on 5.1.
+                try { $verdict = @(& $StopRetryIf $failure); $final = ($verdict.Count -gt 0) -and ($verdict[-1] -eq $true) }
+                catch { $final = $false }
+            }
+            if ($final) {
+                Write-Log "$OperationName attempt $attempt failed: $($failure.Exception.Message). Not retrying: retrying cannot change this error." -Level WARNING
+                throw $failure
+            }
+            Write-Log "$OperationName attempt $attempt failed: $($failure.Exception.Message). Retrying in ${delay}s..." -Level WARNING
             Start-Sleep -Seconds $delay
             $delay *= 2; $attempt++
         }
@@ -2192,8 +2212,8 @@ exit $exitCode
 # SIG # Begin signature block
 # MIIeDwYJKoZIhvcNAQcCoIIeADCCHfwCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAQgJeFssybyeju
-# zEOq34awKvp18jV2ESDN009vRmWYlqCCF6gwggRqMIIC0qADAgECAhA9a+7a4tnR
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDuuXjaIQih3fVB
+# 4eqHzFeKpXsG3Su4KhgRfjJxoICp06CCF6gwggRqMIIC0qADAgECAhA9a+7a4tnR
 # tULR4ioNgMJCMA0GCSqGSIb3DQEBCwUAME0xCzAJBgNVBAYTAk5PMREwDwYDVQQK
 # DAhJdGVhbSBBUzErMCkGA1UEAwwiSXRlYW0gQVMgQ2VydC1SZW5ld2FsIENvZGUg
 # U2lnbmluZzAeFw0yNjA2MDQxMTQyMTJaFw0zNjA2MDQxMTUyMTJaME0xCzAJBgNV
@@ -2324,31 +2344,31 @@ exit $exitCode
 # bSBBUyBDZXJ0LVJlbmV3YWwgQ29kZSBTaWduaW5nAhA9a+7a4tnRtULR4ioNgMJC
 # MA0GCWCGSAFlAwQCAQUAoIGEMBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJ
 # KoZIhvcNAQkDMQwGCisGAQQBgjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQB
-# gjcCARUwLwYJKoZIhvcNAQkEMSIEIILn/aQJibi6eDKIcCVAT8DBfMbnw2YxO1dl
-# j6tyreTZMA0GCSqGSIb3DQEBAQUABIIBgIFnHCUXr0MNF1OOq7gVaK19qwbYciXU
-# I1J+tN4gRAuEMh4glgUTJzABZE1G5Q6CyIHBVsRYpFutQ2v19g8ufACKEU0t/rkG
-# RrJFsll3RWbnatzLSeOllxPKKM6aiuu8U+6u7mOntnYtuYq7zDHUWTElqcmKkRVx
-# EkMECS6yvmmwciKRyBCLu+lsg+TTFlFKjyJNrgLRL+T0556hRBinFEZKC9VKeRWu
-# 4Itfmh8wPqpzG8/lHuCxdrag7kkfVqmHmzFOtG89DJK82jjfXr8oNKbYtQyLA0d5
-# FAZ5lzCWnY2LJrgw40yZMOQqTxOf6wX9gwynoCtnV/t2mrv25GRgz62ydHB1i4ym
-# AX531PKFteJ27IhlFqTEyt8J0CSgbbCbBGvTLS2wrNd50Y4/QcNcg+HQyDkqTgz3
-# sHGMnrpYI3iNmeauZ63IafUcDTvtsvDGnprIiuapR1s79I3PftCt/tEJkVBrl1kB
-# cGJciVa05fCJQJpMkLDiBBNcn9BUrwJAF6GCAyYwggMiBgkqhkiG9w0BCQYxggMT
+# gjcCARUwLwYJKoZIhvcNAQkEMSIEIKhaINjZ68OVBK2xOCtA/0vUvqK02cz5YZud
+# RrqA4964MA0GCSqGSIb3DQEBAQUABIIBgBSzfD253gN91tle/HLx+ZNiGb+2I6Nz
+# 5cB28pjq2H8/FaFaFHwDZyzHPIxFXehZkWjRv+5KUiUk6TnoPa6m9LO/rhW2+fQm
+# zZ3uNlaoCCXgRYljUNdPcSYvB799WmOdErL9HCjs5vhu3dXTNSxkIm9yg9aKpPzi
+# Nn0tqhKVfJefq6y7FrTsEsTYkkyjkul9V8NqeQfdhtUp3DpOfOI29ttX59rGQiQg
+# x7KGP0SQ+XmUh/pZiyvQoB7Ta0iXQG+eGi53BFlzpTNDQ/S9SV0w2AuuTsJwAaKe
+# J68ZftoPvk8AG9vgLIpjiqnBtiv0iBhApoi18grnkSpSdDDvWBnhbhbca/IktaIc
+# x+ChLurbxbdBxO+Usussn75swAsDp9famxMCvifiX9eFwTab/oWefYh9D2zax9+l
+# eOdEq62Hh48Vh+C0RrCRBNzkk09lvESHPAgsK/c53mvYvKlmVEtwFLCt67Deo3OR
+# 37aK/sNIHtTDTR05rKqaAzkuK2je7DXkOaGCAyYwggMiBgkqhkiG9w0BCQYxggMT
 # MIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5j
 # LjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNB
 # NDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUwDQYJYIZIAWUD
 # BAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqGSIb3DQEJBTEP
-# Fw0yNjEwMjcxNTA0MjlaMC8GCSqGSIb3DQEJBDEiBCAsq1ApP5qvUhJeZhOpPj/a
-# +judSp8B8JXf3HjbeN6U1TANBgkqhkiG9w0BAQEFAASCAgCumP3Z0YWUYhKMcq6k
-# L9ulABcHy5mxOLBIzZuV17G7aqbMk8L80VwuUazd92FNs+zvcfSG3dsLQhOB+l2U
-# a2FPv5M2Yyd0AwXzF7XM9gxBOhdulnZal3QnTZdqpvThiuccWAPez3sLQG3AEJvh
-# 4JMzs1E4Zmagy7LF4U+rsuSZb3wp8kHVn4FM7ZNPYIziXSsTsw3ByTPMCTRcFLfv
-# Zju+5Zcsp9KUC4d2+q4r0hsHnNLPWj47OM76k/VVmBuMzXUx4Orfzw2G+b7CYr1w
-# OcEInwTXeOtQJ2ahoZiPS3y7GP1koOpICF8Rm7cvf/ELDltr4m0lMAWCg68AI1yT
-# wClBRMiZeeKq0Xaw7QeWy63XqKce1jeaazzwRrM4CYh2WICApAVhePa+NDetJ5Fk
-# HBOkmf99oi4Es6hjy5WHn5tt5BzDfhuBjWvFmQBA7bXkrcwuPaxzITA2VeySbDZH
-# nR4rsHcXEAHyVEZOixpxINd4gemKPSIk5XtPNQ+kD9ExlkGlTrz+HlNQ3MB7KMri
-# IVO0p8Vz4So9f1elMTCm+Kw24Kz4NAPmveAFzJVYIiJ4xObKy4Y13N28l1XqdrbB
-# d1m/2kqXYp1KknZUKMNulmkV48g3L/10goDc8iw9Lss8YVbFcKQBYfnlG7JiYTik
-# aT+rL8XDlMFXwkyVW+M6ho9fcg==
+# Fw0yNjEyMDMxMDIzNDhaMC8GCSqGSIb3DQEJBDEiBCDYSv/H9+1Y9+QrU+pBBkRO
+# 59WBYOkbDz+AZPbbOJ12PjANBgkqhkiG9w0BAQEFAASCAgB7aZySOvv6uWpYH+lg
+# LfnSXYAy25qD7ZiCqK4ayxEJ1nJh9c22A2uxoIiKWN/b9kkid2c2obm3ZXVwL0J2
+# ChxTfguhHmvulU3MPlpszYst3SHd/I2N3Dbt13RRxZPmXRjbU5dLb1qup1Kt7mUB
+# VaCrVTd+ot1LrpnFLsaYdi5NuXrIC0sHH2W/ofF5REAtko5XKTRzCPscowHKgtnk
+# 7BVZkR6jjXVShLn3g8Jm6rCyhweY8SYRDF0k4DIMkulcEaVX2ixUjp4yc05EuOeZ
+# ol+cBc9tb4tL++DTANvoXrD5c/1Vl8Q29R4wfhpYtzr1jvJsdv8Kp+QGRcTTdI3p
+# 7zdLagGZwX2poyhCUVLzBPbHwcqukEZqi8X/5fwEZHkR5hkT9HMCuYDwUSBXntvC
+# 7bNziN/TrhYZWD2ohPokoGmeP2G8ZagNqHEZ+VEPwGcLmaYTO7J6qflrFvMYBvfk
+# f5KcNI1zCdRfEPPX/DxfSTk0ElZwbOF/bO37Vi0kXQj6LE0JUU1WwVrlIZOC+jSd
+# fYAk5ED5pY5OdZfT7Hj1/UVXGev7ZFdzw8+QOJ3/1xJKzs/FaJXhJPx/r9ER4T69
+# cv+KTq7s9YBLoLRPPwjI2FcZU0lNetrrh7yZVtQz8/yHrxlavSf18zxrILToXkbd
+# 0OUyI0tv5SbJA+d/5FwAxapn/Q==
 # SIG # End signature block
