@@ -254,6 +254,215 @@ expire on their own date.
   creator updates *itself* it stops and asks you to run it again.
 - **Self-healing.** A certificate misconfigured as Netsh that is really IIS-owned is reclassified on its
   next daily run. A missed App Proxy push is retried on the next run.
+- **Install folder permissions.** Every run makes sure `C:\Cert\Renewal` is open to Administrators and
+  SYSTEM only, and reports anything in it owned by another account as possible tampering. See
+  [Install folder permissions](#install-folder-permissions-windows).
+- **Posh-ACME folder permissions.** Every run also makes sure the folder holding the ACME account key and
+  the certificates' private keys is open to Administrators and SYSTEM only. See
+  [Posh-ACME folder permissions](#posh-acme-folder-permissions-windows).
+
+## Install folder permissions (Windows)
+
+`C:\Cert\Renewal` holds the scripts the nightly task runs as SYSTEM, so only Administrators and SYSTEM may
+write there. Bootstrap and every renewal run set this up and keep it that way: inheritance off, owner
+Administrators, full control for SYSTEM and Administrators, nothing else. They change it only when it
+drifted, and log what changed (event `1043`, from bootstrap `1243`). This happens first, before the run writes
+its log. Two effects to know about:
+
+- **Accounts that are not administrators lose access to the folder**: a log shipper, a monitoring account, or
+  an administrator in a PowerShell that is not elevated. A permission you add on `C:\Cert\Renewal` itself is
+  removed again by the next run (event `1043`). To give a service the certificate files, use the export's
+  read access (**[U]pdate** → export files); the export directory keeps it.
+- `Renew-Cert.ps1 -CheckOnly` only reports; it changes no permissions.
+
+The same check looks for **possible tampering** (event `1044`, from bootstrap `1244`): anything in the folder
+that is owned by an account other than SYSTEM, TrustedInstaller or a direct member of the local
+Administrators group (an administrator only through a domain group is not recognised), that gives such an
+account permissions of its own, or that denies SYSTEM or Administrators. Those items get Administrators as owner and lose their own
+permissions. Their **content is not changed**. A script is checked against the publisher's signature and
+the finding says whether it verified; any other file is flagged for you to review. A **link** (junction or
+symbolic link) inside the folder is removed, the link only and not what it points at, unless an
+administrator made it: a link whose own owner is an administrator (a `log` folder moved to another volume,
+say) is kept, never followed, and noted in the run log. On the run that first protects the folder, each kept
+link is also on the card with its target: while the folder was open, other accounts could re-aim a link
+without changing its owner, so check that it still points where you meant. When the run changed something,
+or could not, the
+renewal sends an attention card to Teams; a repair that keeps failing sends it once, not every night, until
+the set of failures changes. The run transcript lists every finding (event `1044` holds the first 20). The
+check also warns when a folder **above** (`C:\Cert`) lets other accounts rename or delete
+`C:\Cert\Renewal`, through its owner or a grant, by the same rule: a `C:\Cert` that a technician created
+by hand is usually reported, because that account owns it. That finding is only reported, in the run log and
+event `1044`, every night until it is fixed; it sends no card, and the scripts never change `C:\Cert`. See
+[troubleshooting.md](troubleshooting.md).
+
+### Check or harden a server by hand
+
+A server running an older release has none of this: its folder inherits `C:\`. Updating fixes it. Run
+bootstrap again, or let the nightly run update itself and fix the folder on the following run. To check or fix
+it now, from an **elevated** PowerShell, in this order:
+
+1. **Find links and remove them.** `icacls /T` follows a link to whatever it points at, so the steps below
+   would act on the target rather than the link. `Get-Acl` reads the link's own permissions, so the `Owner`
+   column below is whoever made the link. The scripts never create links: keep one only if you made it
+   yourself (its owner is an administrator), and remove any other.
+
+   ```powershell
+   Get-ChildItem -LiteralPath 'C:\Cert\Renewal' -Recurse -Force -Attributes ReparsePoint |
+       Select-Object FullName, LinkType, Target, @{ n = 'Owner'; e = { (Get-Acl -LiteralPath $_.FullName).Owner } }
+   ```
+
+   Remove each one with `[System.IO.Directory]::Delete('<path>', $false)` (a folder link) or
+   `[System.IO.File]::Delete('<path>')` (a file link). Both remove the link only. Never use
+   `Remove-Item -Recurse` on a link: Windows PowerShell 5.1 then deletes the contents of the target. Run the
+   listing again until it shows nothing.
+2. **Protect the folder** (inheritance off, SYSTEM + Administrators only). From now on nobody else can
+   create anything in it:
+
+   ```powershell
+   icacls C:\Cert\Renewal /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+   ```
+
+3. **List what is owned by, or gives permissions to, someone else.** On a server, expect only the export
+   directories (`live\<domain>`), with the read access you configured. On a Windows client, files created by
+   an administrator's own account are normal too.
+
+   ```powershell
+   $ok = 'S-1-5-18', 'S-1-5-32-544'
+   Get-ChildItem -LiteralPath 'C:\Cert\Renewal' -Recurse -Force | ForEach-Object {
+       $acl    = Get-Acl -LiteralPath $_.FullName
+       $owner  = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+       $others = @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) |
+           Where-Object { $_.IdentityReference.Value -notin $ok } | ForEach-Object { $_.IdentityReference.Value })
+       if ($owner -notin $ok -or $others) { '{0}  owner {1}  own rules for: {2}' -f $_.FullName, $owner, ($others -join ', ') }
+   }
+   ```
+
+4. **Fix each listed item, one at a time**, except the export directories. Delete anything the scripts do
+   not create, in particular a `Renew-Cert.new.ps1`, and tell the cert team. For the rest:
+
+   ```powershell
+   takeown /F "<item>" /A
+   icacls "<item>" /reset
+   ```
+
+   `takeown /A` makes Administrators the owner, also of an item whose own permissions deny Administrators
+   (`icacls /setowner` is refused on such an item). It only changes the owner, and a file keeps any
+   permission of its own until `/reset` removes it. Check first that the item is not a link (step 1).
+   Never run `/reset /T` on `C:\Cert\Renewal`: it also strips the permissions `cert-secrets.json` and the
+   export directories need. A listed script or config may have been changed. Replace the scripts by running
+   bootstrap again, and check `cert-config.json` (in particular any `PreRenewalScript` / `PostRenewalScript`).
+5. **Make Administrators the owner of everything else.** Run step 1's listing once more first: this command
+   follows links. If you kept a link of your own, skip this step: `/T` would change the owner of everything
+   the link points at.
+
+   ```powershell
+   icacls C:\Cert\Renewal /setowner *S-1-5-32-544 /T /C
+   ```
+
+6. **Verify.** `icacls C:\Cert\Renewal` must show exactly two lines, `NT AUTHORITY\SYSTEM:(OI)(CI)(F)` and
+   `BUILTIN\Administrators:(OI)(CI)(F)` (names are localised). If more lines are left, the folder kept copies
+   of the old rules: remove them with `icacls C:\Cert\Renewal /remove:g <name>`, or let the next run with a
+   current release remove them. Step 3 should now list only the export directories.
+
+## Posh-ACME folder permissions (Windows)
+
+`C:\ProgramData\Posh-ACME` (or the folder `SharedPoshAcmePath` names in `cert-config.json`) holds the ACME
+account key, the private key of every certificate issued on the server, and the Domeneshop credentials
+together with the key that decrypts them. Older releases left it inheriting `C:\ProgramData`, so every
+local account could read all of that. Bootstrap, every renewal run and
+`Create-New-Cert.ps1` (before it issues anything) now give it the same protection and the same
+**possible tampering** check as `C:\Cert\Renewal` (see
+[Install folder permissions](#install-folder-permissions-windows)): inheritance off, owner Administrators,
+full control for SYSTEM and Administrators, nothing else. Changes and findings use the same events (`1043`
+and `1044`, from bootstrap `1243` and `1244`), and their text says *Posh-ACME folder*. A finding goes on
+the same Teams card. One difference: inside this folder, even read access for another account is a finding
+and is removed, because every folder in it holds keys. `Create-New-Cert.ps1` writes no event for this. It
+shows its findings on screen and in its log, and the next nightly run puts them on the card. If the folder
+itself is a link or a file, or its permissions could not be set, `Create-New-Cert.ps1` **stops** with
+*The Posh-ACME folder could not be protected* before it writes any key. Fix the folder (below) and run it
+again.
+
+Nothing the scripts do needs other accounts to read this folder: IIS and the other bindings use the
+certificate store, and a service that needs the files gets them through the export's read access. A
+permission you add on the folder is removed again by the next run.
+
+**Only a dedicated folder is protected.** The scripts leave the folder **unchanged** if `SharedPoshAcmePath`
+points at any of these:
+
+- a drive root;
+- a system folder (`C:\Windows`, `C:\Program Files`, `C:\ProgramData`, `C:\Users`) or a folder above one;
+- a folder inside `C:\Windows`, `C:\Program Files` or a user profile under `C:\Users`;
+- a folder above `C:\Cert\Renewal`;
+- a path written with a short name (`PROGRA~1`) or a folder name ending in a dot or a space;
+- a folder whose own name does not contain `acme`. Changing the permissions of a shared folder would lock
+other software out of it. Every run then warns *The Posh-ACME folder … was NOT protected* (event `1043`,
+Warning) and puts it on the card. Move the Posh-ACME data to a dedicated folder and point
+`SharedPoshAcmePath` at it, or protect the folder by hand (below). `Create-New-Cert.ps1` still creates
+such a folder when it is missing and carries on. A folder inside `C:\Cert\Renewal` is already covered by
+that folder's own check.
+
+**If a finding says the Posh-ACME folder itself was owned by another account**, that account created it
+before the scripts did. The run took it over, but a handle that account opened before then keeps working
+until it is closed. Restart the server once, then run bootstrap again and check that it reports nothing
+more. Treat the keys as exposed (next paragraph).
+
+**If untrusted code could have run on the server** as a local account (a shared server, a compromised
+application pool) while it ran an older release, assume the keys were read. Protecting the folder now does
+not undo that. Tell the cert team, then replace what was readable:
+
+- **The Domeneshop credentials.** The cert team rotates them in Key Vault. They are shared by every
+  server, so this is their call. The next run on each server picks up the new values and re-stamps them
+  onto the stored orders by itself.
+- **The rest, on the server,** from an elevated PowerShell with `$env:POSHACME_HOME` set to the Posh-ACME
+  folder and `Import-Module Posh-ACME`:
+  1. `Set-PAServer LE_PROD; Set-PAAccount -ID <account id> -ResetAltPluginEncryption` replaces the key that
+     decrypts the stored credentials. The account id is `PaAccount` in `cert-config.json`.
+  2. `Set-PAAccount -ID <account id> -KeyRollover` replaces the ACME account key.
+  3. Copy each order folder's `cert.cer` and `cert.key` somewhere only administrators can read. Then, for
+     each certificate, run `Set-PAOrder -MainDomain <domain> -AlwaysNewKey`, and run `Renew-Cert.ps1 -Force`
+     once (read [Force a renewal](#force-a-renewal-now) first). A normal renewal, and `-Force` on its own,
+     keep the old key.
+  4. When the new certificates are in place, revoke the old ones, whose keys may have been read:
+     `Revoke-PACertificate -CertFile <copy of cert.cer> -KeyFile <copy of cert.key>` for each. Then delete
+     the copies.
+
+### Check or harden the Posh-ACME folder by hand
+
+On a server running an older release, run bootstrap again, or wait for the nightly run to update itself
+and protect the folder on the following run. To do it now, from an **elevated** PowerShell (use your
+`SharedPoshAcmePath` if you changed it):
+
+1. **Find links first**, the same way as for the install folder:
+
+   ```powershell
+   Get-ChildItem -LiteralPath 'C:\ProgramData\Posh-ACME' -Recurse -Force -Attributes ReparsePoint |
+       Select-Object FullName, LinkType, Target, @{ n = 'Owner'; e = { (Get-Acl -LiteralPath $_.FullName).Owner } }
+   ```
+
+   Posh-ACME never creates links. Remove each one with `[System.IO.Directory]::Delete('<path>', $false)` (a
+   folder link) or `[System.IO.File]::Delete('<path>')` (a file link). Also check that the folder itself is
+   not a link: `(Get-Item -LiteralPath 'C:\ProgramData\Posh-ACME' -Force).LinkType` must be empty.
+2. **Protect the folder:**
+
+   ```powershell
+   icacls C:\ProgramData\Posh-ACME /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+   icacls C:\ProgramData\Posh-ACME /setowner *S-1-5-32-544
+   ```
+
+3. **Reset everything inside it** to the folder's permissions, with Administrators as owner. Nothing in
+   this folder needs permissions of its own (unlike `C:\Cert\Renewal`), so `/T` is fine here once step 1
+   is clean:
+
+   ```powershell
+   icacls C:\ProgramData\Posh-ACME\* /reset /T /C
+   icacls C:\ProgramData\Posh-ACME /setowner *S-1-5-32-544 /T /C
+   ```
+
+4. **Verify.** `icacls C:\ProgramData\Posh-ACME` must show exactly two lines,
+   `NT AUTHORITY\SYSTEM:(OI)(CI)(F)` and `BUILTIN\Administrators:(OI)(CI)(F)` (names are localised). Look
+   through the folder for anything Posh-ACME does not create (it writes `current-server.txt`, one folder per
+   ACME server, account folders with `acct.json`, and order folders with `order.json`, keys and
+   certificates), and tell the cert team about anything else.
 
 ## Where things live
 

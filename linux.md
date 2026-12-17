@@ -100,6 +100,14 @@ nothing on the box can vouch for it. That is why everything it fetches afterward
 `0750`** — that breaks every certificate using `Files.Group`, and bootstrap re-applies these modes on
 every run, so it stays broken.
 
+If you moved the Posh-ACME data with `SharedPoshAcmePath` in `cert-config.json`, every run sets that
+folder to `0700 root:root` as well. The scripts leave it unchanged and warn on every run when it is a
+symbolic link, or not a folder of its own: a system folder such as `/var/lib` or a folder above one, a
+folder in `/tmp` or `/home`, a path with a `..` in it, or a folder whose name does not contain `acme`. A run whose `0700` did not
+take (a path outside the folders the service may write, say) reports it too, and `Create-New-Cert.ps1`
+stops rather than write a key into a symbolic link or a folder it could not lock down. See
+[troubleshooting.md](troubleshooting.md).
+
 ---
 
 ## The service-principal credential
@@ -250,6 +258,10 @@ grep -m1 ScriptVersion /opt/certrenewal/Renew-Cert.ps1
 To **pin** a version, set `PinVersion` in `/etc/certrenewal/cert-config.json`; the box then stays where it
 is until you clear it. Re-running `install.sh` is also safe at any time — bootstrap is re-runnable, and it
 repairs the layout and re-asserts the directory modes while it is there.
+
+**PowerShell from the snap, installed with version 2.14.0 or earlier:** re-run `sudo sh install.sh` once
+after upgrading. Those versions pinned the unit to one snap revision, which a later snap refresh deletes
+and every renewal then stops without a word. See [troubleshooting.md](troubleshooting.md), *Linux-only*.
 
 ## Verify it worked
 

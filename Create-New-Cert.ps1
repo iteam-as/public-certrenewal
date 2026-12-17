@@ -42,7 +42,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue   # for DPAPI ProtectedData
 
 # CI replaces 'DEV' with the release tag (e.g. 2.0.0) at publish time.
-$ScriptVersion = '2.14.0'
+$ScriptVersion = '2.15.0'
 
 # Self-signed code-signing thumbprints trusted for self-updates (array = rotation overlap).
 # Enforced by THIS running script before any atomic replace; never relax via config/manifest.
@@ -159,7 +159,7 @@ $EventLogSource = 'CertRenewal'
 # as the manifest canary's -Component, and per-script BY DESIGN - the one constant here that must
 # differ between the three copies.
 $ScriptComponent = 'creator'
-$EID = @{ Start = 1100; SecretsWritten = 1110; CertIssued = 1120; CertDeleted = 1130; CertUpdated = 1135; BillingUpdated = 1136; TaskRegistered = 1140; ManifestSigMissing = 1141; SelfUpdate = 1150 }
+$EID = @{ Start = 1100; SecretsWritten = 1110; CertIssued = 1120; CertDeleted = 1130; CertUpdated = 1135; BillingUpdated = 1136; TaskRegistered = 1140; ManifestSigMissing = 1141; UnitExecHealed = 1149; SelfUpdate = 1150 }
 
 # Read by the shared Send-Telemetry (SelfUpdateStatus column). The creator reports its own self-update via
 # the 'self-update' event's RunOutcome; this default keeps the field defined for its other events.
@@ -399,6 +399,1090 @@ function Set-FileOwnerAndMode {
         if ($LASTEXITCODE -ne 0) { Write-Log "  chown ${Owner}:${Group} skipped on ${Path} (not root)." -Level DEBUG }
     }
     catch { Write-Log "Could not apply ${Mode} ${Owner}:${Group} to ${Path}: $($_.Exception.Message)" -Level WARNING }
+}
+
+function Set-FileSystemSecurity {
+    # Write ONLY the sections that were set on $Security - its owner, or its access rules - and nothing else
+    # (issue #165). Set-Acl writes every section the object holds, so a round trip meant to change the access
+    # rules also writes the owner back, and Windows refuses an owner this process may not assign (any user's);
+    # a combined owner + rules write whose owner part is refused can still have applied the rules first (the
+    # #152 lab). The .NET entry points used here persist exactly the sections marked as changed on the object,
+    # so owner and rules are always two separate, independent writes. Windows PowerShell 5.1 (.NET Framework)
+    # has static File/Directory.SetAccessControl; pwsh 7 moved them to FileSystemAclExtensions. Windows-only:
+    # every caller gates on $IsWindowsHost. SHARED VERBATIM (all three scripts).
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [Parameter(Mandatory)][object] $Security
+    )
+    $isDir = $Security -is [System.Security.AccessControl.DirectorySecurity]
+    if ('System.IO.FileSystemAclExtensions' -as [type]) {
+        $info = if ($isDir) { New-Object System.IO.DirectoryInfo($Path) } else { New-Object System.IO.FileInfo($Path) }
+        [System.IO.FileSystemAclExtensions]::SetAccessControl($info, $Security)
+    }
+    elseif ($isDir) { [System.IO.Directory]::SetAccessControl($Path, $Security) }
+    else { [System.IO.File]::SetAccessControl($Path, $Security) }
+}
+
+function New-PrivateUnixFile {
+    # Linux only (issue #165): create a new, empty file that is 0600 from the instant it exists - the mode
+    # is part of the open(2) call (FileStreamOptions.UnixCreateMode, .NET 7+, so pwsh 7.4 on the Linux
+    # floor), so no other account can ever open it, not even for a moment. CreateNew, like New-StagingFile:
+    # an existing file is never reused. Never called on Windows; no type literals, so Windows PowerShell 5.1
+    # (.NET Framework has no such type) parses and loads this function and simply never runs it. Its own
+    # function so the tests that drive the Linux branches on Windows can stand in for it.
+    # SHARED VERBATIM (all three scripts).
+    param([Parameter(Mandatory)][string] $Path)
+    $options = New-Object -TypeName 'System.IO.FileStreamOptions'
+    $options.Mode           = 'CreateNew'
+    $options.Access         = 'Write'
+    $options.Share          = 'None'
+    $options.UnixCreateMode = 'UserRead, UserWrite'
+    [System.IO.File]::Open($Path, $options).Dispose()
+}
+
+function New-StagingFile {
+    # Create a fresh, empty, UNPREDICTABLE sibling of $Target to write into before it is moved into place,
+    # and return its path (issue #165). A fixed staging name (Renew-Cert.new.ps1, privkey.pem.new) let anyone
+    # who could create files in the folder create that name first: they then OWNED the file, the download
+    # overwrote its contents but kept their security descriptor, and the same-volume Move-Item carried that
+    # descriptor onto the script SYSTEM runs. A random GUID cannot be planted ahead of time, and
+    # FileMode.CreateNew fails rather than reuse a file that is somehow there already, so whatever is moved is
+    # always a file THIS process created. -KeepExtension keeps the target's extension last, because
+    # Get-AuthenticodeSignature picks its signature parser from the extension: a downloaded script must still
+    # end in .ps1.
+    # SHARED VERBATIM (all three scripts).
+    param(
+        [Parameter(Mandatory)][string] $Target,
+        [switch] $KeepExtension
+    )
+    # [IO.File] resolves a relative path against the PROCESS directory, not the PowerShell location.
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Target)
+    $dir  = [System.IO.Path]::GetDirectoryName($full)
+    $name = [System.IO.Path]::GetFileName($full)
+    $tag  = [guid]::NewGuid().ToString('N')
+    $leaf = if ($KeepExtension) { '{0}.{1}.new{2}' -f [System.IO.Path]::GetFileNameWithoutExtension($name), $tag, [System.IO.Path]::GetExtension($name) }
+            else { '{0}.{1}.new' -f $name, $tag }
+    $path = [System.IO.Path]::Combine($dir, $leaf)
+    # Linux: owner-only from the moment it exists (New-PrivateUnixFile): created under the umask it would be
+    # 0644, and a chmod right after creating it is not enough, because a descriptor another account opened
+    # in between stays valid and reads what is written later. It stays 0600 only if the caller WRITES into it
+    # ([IO.File]::WriteAllBytes, or Invoke-WebRequest -OutFile, which truncates in place): Copy-Item over it
+    # ends with fchmod to the SOURCE's mode - 0644 for a key Posh-ACME wrote - so callers must not use it.
+    if ($IsWindowsHost) { [System.IO.File]::Open($path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None).Dispose() }
+    else { New-PrivateUnixFile -Path $path }
+    return $path
+}
+
+function Invoke-Icacls {
+    # Run %SystemRoot%\System32\icacls.exe - by its full path, never whatever 'icacls' resolves to - and return
+    # its exit code and output (issue #165). The fallback for the RULES when a .NET ACL write is refused
+    # (Reset-ItemToInheritedAcl: icacls /reset). icacls switches on NO privilege (issue #178, measured): on an
+    # item whose own rules deny SYSTEM and Administrators it is refused exactly like the .NET write, so the
+    # OWNER goes through takeown (Invoke-Takeown) first - once Administrators own the item, the owner's
+    # implicit right to change the rules is what lets /reset through. Callers
+    # never pass /C, because with /C icacls exits 0 even when it failed, and always pass /L so a link is
+    # changed itself and never what it points at. Never throws: the scripts run with $ErrorActionPreference
+    # 'Stop', under which Windows PowerShell 5.1 turns a native command's stderr line (2>&1) into a
+    # TERMINATING error - so a failing icacls would throw out of its caller instead of returning its exit
+    # code. Hence the local 'Continue', and ExitCode -1 when icacls could not even be started. Windows-only.
+    # SHARED VERBATIM (all three scripts).
+    param([Parameter(Mandatory)][string[]] $Arguments)
+    $ErrorActionPreference = 'Continue'
+    try {
+        $exe  = [System.IO.Path]::Combine([Environment]::SystemDirectory, 'icacls.exe')
+        # Checked first: a command that cannot start leaves $LASTEXITCODE at whatever the last one set.
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return [pscustomobject]@{ ExitCode = -1; Output = "$exe not found" } }
+        $out  = & $exe @Arguments 2>&1
+        $code = $LASTEXITCODE
+        return [pscustomobject]@{ ExitCode = $code; Output = ((@($out) | ForEach-Object { [string]$_ }) -join ' ').Trim() }
+    }
+    catch { return [pscustomobject]@{ ExitCode = -1; Output = $_.Exception.Message } }
+}
+
+function Invoke-Takeown {
+    # Run %SystemRoot%\System32\takeown.exe /F <Path> /A - by its full path, never whatever 'takeown' resolves
+    # to - and return its exit code and output (issue #178). The OWNER fallback of Reset-ItemToInheritedAcl:
+    # takeown switches on SeTakeOwnershipPrivilege, which an administrator or SYSTEM holds but a process does
+    # not enable by itself, so it can make BUILTIN\Administrators (/A) the owner of an item whose own rules deny
+    # SYSTEM and Administrators WRITE_OWNER - where icacls /setowner, which enables nothing, is refused like the
+    # .NET write. The arguments are fixed here: one item, never /R or /D, and a path holding a wildcard (which
+    # takeown would expand; no real file name contains one) is refused unrun. takeown has no switch that keeps
+    # it off a link's target (/SKIPSL applies to /R only), so the CALLER checks the item is not a link right
+    # before this. Decided by the exit code only: takeown's messages are localised. Never throws, for the same
+    # reason as Invoke-Icacls (Windows PowerShell 5.1 makes a native stderr line under 'Stop' a terminating
+    # error), hence the local 'Continue', and ExitCode -1 when takeown did not run. Windows-only.
+    # SHARED VERBATIM (all three scripts).
+    param([Parameter(Mandatory)][string] $Path)
+    $ErrorActionPreference = 'Continue'
+    try {
+        if ($Path.IndexOfAny([char[]]'*?') -ge 0) { return [pscustomobject]@{ ExitCode = -1; Output = "refused: '$Path' holds a wildcard" } }
+        $exe  = [System.IO.Path]::Combine([Environment]::SystemDirectory, 'takeown.exe')
+        # Checked first: a command that cannot start leaves $LASTEXITCODE at whatever the last one set.
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return [pscustomobject]@{ ExitCode = -1; Output = "$exe not found" } }
+        $out  = & $exe '/F' $Path '/A' 2>&1
+        $code = $LASTEXITCODE
+        return [pscustomobject]@{ ExitCode = $code; Output = ((@($out) | ForEach-Object { [string]$_ }) -join ' ').Trim() }
+    }
+    catch { return [pscustomobject]@{ ExitCode = -1; Output = $_.Exception.Message } }
+}
+
+function Reset-ItemToInheritedAcl {
+    # After a file has been MOVED into place, or when the tamper check finds an item somebody else set up, make
+    # it look as if it had been created there (issue #165): owner BUILTIN\Administrators, no explicit rules,
+    # inheritance on - so it carries exactly what its folder grants and nothing a moved or planted security
+    # descriptor brought along. Two separate writes (Set-FileSystemSecurity), so a refused owner change cannot
+    # take the rules reset with it, or the other way round. A write .NET is refused - an item whose own rules
+    # deny SYSTEM and Administrators the right to change them - is retried with a tool that gets past them
+    # (issue #178): the OWNER with takeown /A (Invoke-Takeown), which switches on SeTakeOwnershipPrivilege; the
+    # RULES with icacls /reset (Invoke-Icacls), which switches on nothing but succeeds once Administrators own
+    # the item, through the owner's implicit right to change the rules. icacls /setowner, the owner fallback
+    # until #178, was refused on such an item exactly like the .NET write. Right before takeown the DISK is
+    # asked again whether the item is a link: whoever owns it can swap it for a junction after the caller's
+    # check, and takeown offers no switch that keeps it off a link's target. A link (or an item whose
+    # attributes cannot be read) is refused with a WARNING and the result is $false at once - the rules step
+    # is skipped too, since its .NET write also goes by path. Only for items that SHOULD inherit: a file with
+    # deliberate explicit rules (cert-secrets.json) keeps calling its own restrict helper, after this. Never
+    # fatal: a step that fails both ways is a WARNING and the result is $false. Every caller is a mutation path
+    # that -DryRun already skips. No-op on Linux, where Set-FileOwnerAndMode does this job. SHARED VERBATIM
+    # (all three scripts).
+    param([Parameter(Mandatory)][string] $Path)
+    if (-not $IsWindowsHost) { return $true }
+    $ok    = $true
+    $isDir = Test-Path -LiteralPath $Path -PathType Container
+    try {
+        $owner = if ($isDir) { New-Object System.Security.AccessControl.DirectorySecurity } else { New-Object System.Security.AccessControl.FileSecurity }
+        $owner.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))   # BUILTIN\Administrators
+        Set-FileSystemSecurity -Path $Path -Security $owner
+    }
+    catch {
+        $why    = $_.Exception.Message
+        $notRun = $null
+        try {
+            if ([System.IO.File]::GetAttributes($Path) -band [System.IO.FileAttributes]::ReparsePoint) {
+                $notRun = 'it is a link or other reparse point now, and takeown could change what it points at'
+            }
+        }
+        catch { $notRun = "its attributes cannot be read ($($_.Exception.Message))" }
+        if ($notRun) {
+            Write-Log "Could not make Administrators the owner of ${Path}: $why - takeown not tried: $notRun. Its permissions were not reset either; inspect it by hand." -Level WARNING
+            return $false
+        }
+        $r = Invoke-Takeown -Path $Path
+        if ($r.ExitCode -ne 0) { $ok = $false; Write-Log "Could not make Administrators the owner of ${Path}: $why (takeown: $($r.Output))" -Level WARNING }
+        else { Write-Log "Made Administrators the owner of $Path with takeown (the direct write was refused: $why)." -Level DEBUG }
+    }
+    try {
+        $rules = if ($isDir) { New-Object System.Security.AccessControl.DirectorySecurity } else { New-Object System.Security.AccessControl.FileSecurity }
+        $rules.SetAccessRuleProtection($false, $false)   # inherit from the folder, and no explicit rule at all
+        Set-FileSystemSecurity -Path $Path -Security $rules
+    }
+    catch {
+        $why = $_.Exception.Message
+        $r   = Invoke-Icacls -Arguments @($Path, '/reset', '/L', '/Q')
+        if ($r.ExitCode -ne 0) { $ok = $false; Write-Log "Could not reset ${Path} to its folder's permissions: $why (icacls: $($r.Output))" -Level WARNING }
+        else { Write-Log "Reset $Path to its folder's permissions with icacls (the direct write was refused: $why)." -Level DEBUG }
+    }
+    return $ok
+}
+
+function Get-FileSystemSecurity {
+    # An item's owner and access rules, as Get-Acl reads them (a FileSecurity or a DirectorySecurity). Its own
+    # function so the tests can hand the callers REAL ACL objects built from SDDL. Windows-only: Get-Acl does
+    # not exist on Linux, and nothing calls this there. SHARED VERBATIM (all three scripts).
+    param([Parameter(Mandatory)][string] $Path)
+    return Get-Acl -LiteralPath $Path -ErrorAction Stop
+}
+
+function Get-InstallRootAclDrift {
+    # How the install folder's ACL differs from its protected shape (issue #165), one phrase per aspect, or
+    # an empty list when there is nothing to do. The shape: inheritance OFF, owner BUILTIN\Administrators,
+    # and exactly two explicit rules - SYSTEM and Administrators, Allow FullControl, inherited by every
+    # subfolder and file. Anything else is drift, including a grant someone added by hand. Compared by SID,
+    # so a localised Windows (Administratorer, NT-MYNDIGHET\SYSTEM) reads the same. Pure: it takes the ACL
+    # object, which keeps the decision unit-testable. SHARED VERBATIM (all three scripts).
+    param([Parameter(Mandatory)][object] $Security)
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    $full    = [System.Security.AccessControl.FileSystemRights]::FullControl
+    $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $wanted  = @('S-1-5-18', 'S-1-5-32-544')   # NT AUTHORITY\SYSTEM, BUILTIN\Administrators
+    $drift   = @()
+    $owner   = $Security.GetOwner($sidType)
+    if (-not $owner -or $owner.Value -ne 'S-1-5-32-544') {
+        $drift += "owner is $(if ($owner) { $owner.Value } else { 'not set' }), not Administrators"
+    }
+    if (-not $Security.AreAccessRulesProtected) { $drift += 'inherits the parent folder''s rules' }
+    $explicit = @($Security.GetAccessRules($true, $false, $sidType))
+    $isWanted = {
+        param($Rule)
+        ($wanted -contains $Rule.IdentityReference.Value) -and $Rule.AccessControlType -eq 'Allow' -and
+            (($Rule.FileSystemRights -band $full) -eq $full) -and $Rule.InheritanceFlags -eq $inherit -and
+            $Rule.PropagationFlags -eq 'None'
+    }
+    foreach ($sid in $wanted) {
+        if (-not @($explicit | Where-Object { $_.IdentityReference.Value -eq $sid -and (& $isWanted $_) }).Count) {
+            $drift += "no inheritable full control for $sid"
+        }
+    }
+    foreach ($rule in $explicit) {
+        if (-not (& $isWanted $rule)) {
+            $drift += "extra rule: $($rule.AccessControlType) $($rule.FileSystemRights) for $($rule.IdentityReference.Value)"
+        }
+    }
+    return , @($drift)
+}
+
+function Set-InstallRootAcl {
+    # Give the install folder its protected ACL (issue #165) - only when Get-InstallRootAclDrift says it has
+    # drifted, so a healthy box is not rewritten every night. The owner and the access rules are written
+    # separately and only when each one drifted. Turning inheritance off REPLACES the rules the folder's
+    # children inherited (BUILTIN\Users read + create, CREATOR OWNER, Windows 11's Authenticated Users modify)
+    # with these two; a child's own EXPLICIT rules are untouched, which is what keeps cert-secrets.json
+    # (protected, Administrators + SYSTEM) and every 'Files' export directory (protected, plus its
+    # Files.ReadAccess accounts) exactly as their own helpers left them. -DryRun only reports.
+    # Each write goes BY PATH, and Windows follows a link at that path: had the folder been swapped for a
+    # junction since its caller checked it (the account that created a squatted C:\ProgramData\Posh-ACME
+    # owns it and may delete it, issue #168), the rules - inherited by everything below - would land on
+    # whatever the junction points at, C:\Windows say. So the disk is asked again right before each write,
+    # and a link is refused (a Failed entry); what remains is the instant between that check and the write.
+    # Returns Drift (what was wrong), Changed, and Failed (one message per write that did not take).
+    # SHARED VERBATIM (all three scripts).
+    param([Parameter(Mandatory)][string] $Path)
+    $drift  = Get-InstallRootAclDrift -Security (Get-FileSystemSecurity -Path $Path)
+    $result = [pscustomobject]@{ Drift = $drift; Changed = $false; Failed = @() }
+    if (-not $drift.Count) { return $result }
+    if ($DryRun) {
+        Write-Log "[DryRun] WOULD protect the permissions of $Path ($($drift -join '; '))." -Level INFO
+        return $result
+    }
+    $adminSid  = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')   # BUILTIN\Administrators
+    $systemSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')        # NT AUTHORITY\SYSTEM
+    $refuseLink = {
+        if ([System.IO.File]::GetAttributes($Path) -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "$Path is now a link or other reparse point - not changed, so its target keeps its own permissions"
+        }
+    }
+    if (@($drift | Where-Object { $_ -like 'owner *' }).Count) {
+        try {
+            & $refuseLink
+            $owner = New-Object System.Security.AccessControl.DirectorySecurity
+            $owner.SetOwner($adminSid)
+            Set-FileSystemSecurity -Path $Path -Security $owner
+            $result.Changed = $true
+        }
+        catch { $result.Failed += "owner: $($_.Exception.Message)" }
+    }
+    if (@($drift | Where-Object { $_ -notlike 'owner *' }).Count) {
+        try {
+            & $refuseLink
+            $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+            $rules   = New-Object System.Security.AccessControl.DirectorySecurity
+            $rules.SetAccessRuleProtection($true, $false)   # inheritance off; the inherited rules are dropped
+            foreach ($sid in $systemSid, $adminSid) {
+                $rules.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                    $sid, 'FullControl', $inherit, 'None', 'Allow')))
+            }
+            Set-FileSystemSecurity -Path $Path -Security $rules
+            $result.Changed = $true
+        }
+        catch { $result.Failed += "access rules: $($_.Exception.Message)" }
+    }
+    return $result
+}
+
+function Get-LocalAdministratorSids {
+    # The SIDs of the DIRECT members of the local Administrators group, users and groups alike, read through
+    # the WinNT provider by SID - so a localised group name (Administratorer) and an orphaned or Entra ID
+    # member cannot break it the way they break Get-LocalGroupMember. Nested membership (an account that is
+    # an administrator only through a domain or Entra group inside the local group) is NOT expanded; there is
+    # no offline way to do that. Used only to tell an administrator's own file from a planted one: an
+    # elevated administrator on a Windows CLIENT owns what it creates, where a server hands that to the
+    # Administrators group. One member that does not resolve (a domain controller out of reach) is skipped,
+    # not the whole list; and the lookup runs in its own runspace with a deadline, because a WinNT query for
+    # domain members can stall for minutes on a box that is offline - the nightly run must not wait on it.
+    # An empty list when the lookup fails or times out. SHARED VERBATIM (all three scripts).
+    param([int] $TimeoutSeconds = 20)
+    $ps = $null
+    try {
+        $ps = [PowerShell]::Create()
+        [void]$ps.AddScript({
+            $name  = (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')).Translate(
+                [System.Security.Principal.NTAccount]).Value.Split('\')[-1]
+            $group = [ADSI]('WinNT://./' + $name + ',group')
+            foreach ($member in @($group.Invoke('Members'))) {
+                try {
+                    $bytes = $member.GetType().InvokeMember('objectSid', 'GetProperty', $null, $member, $null)
+                    (New-Object System.Security.Principal.SecurityIdentifier($bytes, 0)).Value
+                }
+                catch { }   # this member only
+            }
+        })
+        $async = $ps.BeginInvoke()
+        if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($TimeoutSeconds))) {
+            Write-Log "The local Administrators group did not answer within $TimeoutSeconds seconds; only SYSTEM, Administrators and TrustedInstaller count as trusted owners this run." -Level DEBUG
+            [void]$ps.BeginStop($null, $null)
+            $ps = $null   # still running: disposing it now would wait for it
+            return , @()
+        }
+        $sids = @($ps.EndInvoke($async) | ForEach-Object { [string]$_ } | Where-Object { $_ })
+        return , @($sids)
+    }
+    catch {
+        Write-Log "Could not list the local Administrators group: $($_.Exception.Message)" -Level DEBUG
+        return , @()
+    }
+    finally { if ($ps) { $ps.Dispose() } }
+}
+
+function Get-SidDisplayName {
+    # 'DOMAIN\name (S-1-...)' for a log line, or the bare SID when it no longer resolves. SHARED VERBATIM
+    # (all three scripts).
+    param([string] $Sid)
+    if (-not $Sid) { return '(no owner)' }
+    try {
+        $name = (New-Object System.Security.Principal.SecurityIdentifier($Sid)).Translate([System.Security.Principal.NTAccount]).Value
+        return "$name ($Sid)"
+    }
+    catch { return $Sid }
+}
+
+function Test-InstallTrustedSid {
+    # Whether the install folder trusts $Sid as an owner or in a rule of its own (issue #165): SYSTEM,
+    # Administrators, TrustedInstaller, or a DIRECT member of the local Administrators group (see
+    # Get-LocalAdministratorSids for why). $Cache is a hashtable the caller keeps for one run, so that group
+    # is listed at most once, and only when a SID outside the well-known three turns up. SHARED VERBATIM
+    # (all three scripts).
+    param(
+        [string] $Sid,
+        [Parameter(Mandatory)][hashtable] $Cache
+    )
+    if (-not $Sid) { return $false }
+    if (@('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464') -contains $Sid) { return $true }
+    # ForEach-Object unrolls the list: Get-LocalAdministratorSids returns , @(...), and @() around that call
+    # would make a one-element array holding the list, which -contains never matches.
+    if (-not $Cache.ContainsKey('Admins')) { $Cache['Admins'] = @(Get-LocalAdministratorSids | ForEach-Object { $_ }) }
+    return [bool]($Cache['Admins'] -contains $Sid)
+}
+
+function Get-InstallItemAclIssue {
+    # What is wrong with ONE item's own security descriptor under the install folder (issue #165), one phrase
+    # each, or an empty list. Pure apart from the trust lookup: it takes the ACL object. Three kinds:
+    #  - an owner that is not trusted (Test-InstallTrustedSid): an owner can always rewrite the item's rules;
+    #  - an explicit Allow rule for anyone else. The owner alone is not enough: a non-administrator who created
+    #    a folder here before #165 held WRITE_DAC on everything SYSTEM later wrote into it, and could add
+    #    rules of its own to those SYSTEM-owned files. One exemption: a READ-only grant (read, list, execute,
+    #    read attributes and permissions) on a FOLDER - exactly what Set-ExportDirectoryAccess writes for
+    #    Files.ReadAccess on a 'Files' export directory - unless the folder lies under one this walk already
+    #    found tampered with ($UnderTampered), in which case nothing below it is taken on trust. A file never
+    #    carries a legitimate grant for anyone else: the scripts reset every file they place to inherit.
+    #    -NoReadOnlyExemption drops the exemption altogether: in the Posh-ACME home (issue #168) a read grant
+    #    on an order folder is a read grant on its private key, and nothing cert-renewal does puts one there;
+    #  - an explicit Deny rule for SYSTEM or Administrators, which serves only to lock this process out.
+    # cert-secrets.json (protected, Administrators + SYSTEM only) passes. SHARED VERBATIM (all three scripts).
+    param(
+        [Parameter(Mandatory)][object] $Security,
+        [switch] $Directory,
+        [switch] $UnderTampered,
+        [switch] $NoReadOnlyExemption,
+        [Parameter(Mandatory)][hashtable] $Cache
+    )
+    $sidType  = [System.Security.Principal.SecurityIdentifier]
+    # ReadAndExecute + Synchronize (0x1200A9), GENERIC_READ and GENERIC_EXECUTE - as unsigned 32-bit masks.
+    $readOnly = [int64]0x1200A9 + [int64]2147483648 + [int64]536870912
+    $issues   = @()
+    $owner    = $Security.GetOwner($sidType)
+    $ownerSid = if ($owner) { $owner.Value } else { '' }
+    if (-not (Test-InstallTrustedSid -Sid $ownerSid -Cache $Cache)) {
+        $issues += "owned by $(Get-SidDisplayName -Sid $ownerSid), which is not SYSTEM, TrustedInstaller or a direct member of the local Administrators group"
+    }
+    foreach ($rule in @($Security.GetAccessRules($true, $false, $sidType))) {
+        $sid = $rule.IdentityReference.Value
+        if ([string]$rule.AccessControlType -eq 'Deny') {
+            if (@('S-1-5-18', 'S-1-5-32-544') -contains $sid) {
+                $issues += "a rule of its own DENIES $(Get-SidDisplayName -Sid $sid) '$($rule.FileSystemRights)'"
+            }
+            continue
+        }
+        if (Test-InstallTrustedSid -Sid $sid -Cache $Cache) { continue }
+        $rights = [int64][int]$rule.FileSystemRights
+        if ($rights -lt 0) { $rights += [int64]4294967296 }
+        if ($Directory -and -not $UnderTampered -and -not $NoReadOnlyExemption -and (($rights -band ([int64]4294967295 -bxor $readOnly)) -eq 0)) { continue }
+        $issues += "a rule of its own gives $(Get-SidDisplayName -Sid $sid) '$($rule.FileSystemRights)'"
+    }
+    return , @($issues)
+}
+
+function Remove-InstallLink {
+    # Remove a link - a junction, a mount point or a symbolic link - found UNDER the install folder (issue
+    # #165): the link itself, never what it points at. cert-renewal never creates one, and a link left in place
+    # stays in the hands of whoever made it: they can re-aim it at any folder on the box, and SYSTEM then writes
+    # its transcript, its config backups or the exported certificate files there. Directory.Delete(path,
+    # $false) removes a directory link without following it, and refuses a real directory that is not empty;
+    # File.Delete removes a file link. Never Remove-Item: Windows PowerShell 5.1 recurses into a junction's
+    # target. Any other reparse point (a cloud-file placeholder, a deduplicated file) is data, not a link: it
+    # is left alone. Returns 'Removed', 'NotALink', or 'Failed: <why>'. SHARED VERBATIM (all three scripts).
+    param([Parameter(Mandatory)][object] $Item)
+    if (@('Junction', 'SymbolicLink') -notcontains [string]$Item.LinkType) { return 'NotALink' }
+    try {
+        if ($Item.PSIsContainer) { [System.IO.Directory]::Delete($Item.FullName, $false) }
+        else { [System.IO.File]::Delete($Item.FullName) }
+        return 'Removed'
+    }
+    catch { return "Failed: $($_.Exception.Message)" }
+}
+
+function Get-InstallContentNote {
+    # A repaired item gets a trusted owner, but its CONTENT is still whatever the other account left there
+    # (issue #165): a planted Create-New-Cert.ps1, or a cert-config.json with a PostRenewalScript that runs as
+    # SYSTEM. A .ps1 is checked against the same Authenticode allow-list self-update uses; anything else is
+    # flagged for a person to review. Never throws. SHARED VERBATIM (all three scripts).
+    param([Parameter(Mandatory)][string] $Path)
+    if ([System.IO.Path]::GetExtension($Path) -ne '.ps1') { return 'content NOT verified - review it' }
+    try {
+        $auth = Test-AuthenticodeAllowed -FilePath $Path
+        if ($auth.Allowed) { return "content verified: signed by an allowed signer ($($auth.Thumbprint))" }
+        return "content NOT verified ($($auth.Reason)) - review it, or run bootstrap again to replace the scripts"
+    }
+    catch { return "content NOT verified ($($_.Exception.Message)) - review it" }
+}
+
+function Repair-InstallTreeOwnership {
+    # The tamper check (issue #165), run once the install folder itself is protected. Every item in and under
+    # it is checked by Get-InstallItemAclIssue - an untrusted owner, a rule of its own for anyone else, a Deny
+    # for SYSTEM or Administrators - and an item with any of those is reported as possible tampering and
+    # repaired: owner -> Administrators, its own rules dropped so it inherits only what the protected folder
+    # grants (Reset-ItemToInheritedAcl, with takeown and icacls as the fallback for an item that locks SYSTEM
+    # out). A file's finding says whether its CONTENT was verified (Get-InstallContentNote), because a clean
+    # owner does not make a planted file safe. An item whose permissions cannot be read is treated the same way.
+    # A folder is listed only AFTER its repair, so whoever set it up can no longer add or swap anything in it
+    # while the walk is inside; a folder whose repair FAILED is not entered at all (it is still theirs); and
+    # everything under a tampered-with folder is checked without the read-only-folder exemption.
+    # Links (junction, symbolic link) are never followed. Whether an item is a link is read from the DISK each
+    # time, never from the listing: the owner of a folder can turn it into a junction after the listing, and a
+    # stale answer would have SYSTEM walk - and reset - wherever it points. So the check runs before an item is
+    # looked at and again after its repair, right before the folder is listed. A link whose own owner is
+    # trusted, with no rule of its own for anyone else (a read-only grant is allowed, as on a folder) and not
+    # under a tampered-with folder, is an administrator's (a log\ junction to another volume): kept, and
+    # logged. But re-aiming a junction needs only write access to it, which BUILTIN\Users held on every folder
+    # here while the tree still inherited C:\ - and re-aiming changes neither its owner nor its rules. So with
+    # -WasOpen (Protect-InstallRoot found the folder's ACL drifted this run) every kept link is also a finding,
+    # Kind 'Verify', naming its target for a person to check. Any other link is removed - the
+    # link, not what it points at (Remove-InstallLink): left in place, its creator could re-aim it at any
+    # folder and SYSTEM would write there. What remains: a handle the owner opened on the folder BEFORE its
+    # repair keeps its access, so the owner could still turn it into a junction between the second check and
+    # the listing - a window of microseconds, and only for a folder that was already theirs.
+    # A reparse point that is NOT a link (any tag can be set by whoever may write the item) has its own owner
+    # and rules checked like anything else, but is never changed or entered: 'RepairFailed' when they let a
+    # non-administrator change it. A name Win32 cannot address (a trailing dot or space, a device name) is
+    # 'RepairFailed' at once, with its \\?\ path: nothing here can read or fix it by its normal path.
+    # One item can never stop the walk: its repair is wrapped, and a failure is a finding - unless the item is
+    # simply GONE (a staging file the creator or a download removed meanwhile), which is skipped with an INFO
+    # line rather than raised as tampering. -DryRun (and
+    # -CheckOnly, through Protect-InstallRoot) reports and changes nothing. Returns the findings, each { Kind;
+    # Text }: Kind 'Repaired' (changed this run), 'RepairFailed' (still there - fix by hand), 'Verify' (a kept
+    # link to check, see -WasOpen), or 'Reported' (report-only run, or a reparse point that is data rather
+    # than a link). -NoReadOnlyExemption is passed on to every Get-InstallItemAclIssue (the Posh-ACME home,
+    # issue #168). SHARED VERBATIM (all three scripts).
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [hashtable] $Cache = @{},
+        [switch] $WasOpen,
+        [switch] $NoReadOnlyExemption
+    )
+    $findings = @()
+    $reparse  = [System.IO.FileAttributes]::ReparsePoint
+    # The \\?\ form of a path (\\?\UNC\ for a share): it reaches the name exactly as it is on the disk.
+    $longOf   = {
+        param([string] $Of)
+        if ($Of.StartsWith('\\?\')) { $Of } elseif ($Of.StartsWith('\\')) { '\\?\UNC\' + $Of.Substring(2) } else { '\\?\' + $Of }
+    }
+    # Whether the NORMAL path reaches the item. File/Directory.Exists read the entry itself, so a link whose
+    # target is missing still counts.
+    $isReachable = { param([string] $Of) [System.IO.File]::Exists($Of) -or [System.IO.Directory]::Exists($Of) }
+    # Whether a path is gone: the \\?\ form is asked too, because the normal one cannot reach a name Win32
+    # rewrites (see the name check below).
+    $isGone   = {
+        param([string] $Of)
+        $long = & $longOf $Of
+        -not ((& $isReachable $Of) -or [System.IO.File]::Exists($long) -or [System.IO.Directory]::Exists($long))
+    }
+    $rootItem = Get-Item -LiteralPath $Path -Force
+    $pending  = New-Object System.Collections.Generic.Queue[object]
+    $pending.Enqueue([pscustomobject]@{ Item = $rootItem; UnderTampered = $false })
+    while ($pending.Count) {
+        $entry    = $pending.Dequeue()
+        $item     = $entry.Item
+        $p        = $item.FullName
+        $isRoot   = [object]::ReferenceEquals($item, $rootItem)
+        $tampered = $false
+        $failed   = $false
+        if (-not $isRoot) {
+            # A name Win32 cannot address by its normal path exists only if someone created it through \\?\,
+            # i.e. on purpose: the normal path resolves to something else, so nothing below could read, check
+            # or fix it. A name ending in a dot or a space always is one (Win32 strips them). A device name
+            # (NUL, COM1, aux.example.com) only is when the normal path does not reach it: current Windows
+            # builds no longer reserve a device name with an extension, and live\<MainDomain> may well be
+            # aux.customer.no.
+            if ($item.Name -match '[. ]$' -or ($item.Name -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$' -and -not (& $isReachable $p))) {
+                $findings += [pscustomobject]@{ Kind = $(if ($DryRun) { 'Reported' } else { 'RepairFailed' }); Text = "${p}: a name Windows cannot address by its normal path (it ends in a dot or a space, or is a device name), which cert-renewal never creates - not checked, changed or entered; inspect it and remove it by hand through $(& $longOf $p)" }
+                continue
+            }
+            try { $isLink = [bool]([System.IO.File]::GetAttributes($p) -band $reparse) }   # the disk, not the listing
+            catch {
+                if (& $isGone $p) { Write-Log "$p disappeared during the check - skipped." -Level INFO; continue }
+                $isLink = [bool]($item.Attributes -band $reparse)
+            }
+            if ($isLink) {
+                try { $live = Get-Item -LiteralPath $p -Force -ErrorAction Stop }
+                catch {
+                    if (& $isGone $p) { Write-Log "$p disappeared during the check - skipped." -Level INFO; continue }
+                    $findings += [pscustomobject]@{ Kind = 'RepairFailed'; Text = "$p is a link or other reparse point that cannot be read ($($_.Exception.Message)) - not entered; inspect it and remove it by hand" }
+                    continue
+                }
+                $linkType = [string]$live.LinkType   # read now: it is worked out from the disk, and the link may be about to go
+                if (@('Junction', 'SymbolicLink') -notcontains $linkType) {
+                    # Data rather than a link (a cloud-file placeholder, a deduplicated file) - or a tag of
+                    # anyone's choosing: setting one needs only write access. Its own owner and rules are checked
+                    # all the same, but it is never changed or entered: a write would go through whatever
+                    # handles that tag.
+                    try {
+                        $rpIssues = @(Get-InstallItemAclIssue -Security (Get-FileSystemSecurity -Path $p) -Directory:([bool]$live.PSIsContainer) `
+                            -UnderTampered:([bool]$entry.UnderTampered) -NoReadOnlyExemption:$NoReadOnlyExemption -Cache $Cache | ForEach-Object { $_ })
+                    }
+                    catch {
+                        if (& $isGone $p) { Write-Log "$p disappeared during the check - skipped." -Level INFO; continue }
+                        $rpIssues = @("its permissions cannot be read by this process ($($_.Exception.Message))")
+                    }
+                    if ($rpIssues.Count) {
+                        $findings += [pscustomobject]@{ Kind = $(if ($DryRun) { 'Reported' } else { 'RepairFailed' }); Text = "${p}: a reparse point that is not a link (a tag cert-renewal does not know), and $($rpIssues -join '; ') - not changed or entered; inspect it and remove it by hand" }
+                    }
+                    elseif ($WasOpen -and $live.PSIsContainer) {
+                        # Rewriting a folder's reparse data needs only the write-data right on it - the same
+                        # right that re-aims a junction, held by BUILTIN\Users while the tree was open.
+                        $how = if ($DryRun) { 'the folders here are still open to other accounts (this report-only run closed nothing)' }
+                               else { 'other accounts could write to the folders here until this run' }
+                        $findings += [pscustomobject]@{ Kind = 'Verify'; Text = "$p is a reparse point that is not a link (a cloud-file placeholder or a deduplicated file?), which cert-renewal never creates - left unchanged; $how, so inspect it" }
+                    }
+                    else {
+                        $findings += [pscustomobject]@{ Kind = 'Reported'; Text = "$p is a reparse point that is not a link (a cloud-file placeholder or a deduplicated file?), which cert-renewal never creates - left unchanged; inspect it" }
+                    }
+                    continue
+                }
+                $to = ''
+                try { $to = (@($live.Target) | Where-Object { $_ }) -join ', ' } catch { }
+                if (-not $to) { $to = 'an unknown target' }
+                try {
+                    # Get-Acl reads the link's OWN descriptor, not its target's.
+                    $linkIssues = @(Get-InstallItemAclIssue -Security (Get-FileSystemSecurity -Path $p) -Directory:([bool]$live.PSIsContainer) `
+                        -UnderTampered:([bool]$entry.UnderTampered) -NoReadOnlyExemption:$NoReadOnlyExemption -Cache $Cache | ForEach-Object { $_ })
+                }
+                catch {
+                    if (& $isGone $p) { Write-Log "$p disappeared during the check - skipped." -Level INFO; continue }
+                    $linkIssues = @("its permissions cannot be read by this process ($($_.Exception.Message))")
+                }
+                if (-not $linkIssues.Count -and -not $entry.UnderTampered) {
+                    Write-Log "Kept the link $p ($linkType to $to): an administrator made it. The check does not follow it." -Level INFO
+                    if ($WasOpen) {
+                        $how = if ($DryRun) { 'the folders here are still open to other accounts (this report-only run closed nothing), so they can re-aim it without changing its owner' }
+                               else { 'until this run other accounts could write to the folders here and so re-aim it without changing its owner' }
+                        $findings += [pscustomobject]@{ Kind = 'Verify'; Text = "${p}: a link ($linkType) an administrator made, kept - but $how; verify that it still points where it should: $to" }
+                    }
+                    continue
+                }
+                $why = if ($linkIssues.Count) { $linkIssues -join '; ' } else { 'it lies in a folder this check found tampered with' }
+                if ($DryRun) {
+                    $findings += [pscustomobject]@{ Kind = 'Reported'; Text = "${p}: a link ($linkType to $to) that an administrator did not make: $why" }
+                    Write-Log "[DryRun] WOULD remove the link $p (the link only, not what it points at)." -Level INFO
+                    continue
+                }
+                $removed = Remove-InstallLink -Item $live
+                if ($removed -eq 'Removed') {
+                    $findings += [pscustomobject]@{ Kind = 'Repaired'; Text = "${p}: a link ($linkType to $to) that an administrator did not make ($why) - removed; what it pointed at is untouched" }
+                }
+                elseif (& $isGone $p) { Write-Log "$p disappeared during the check - skipped." -Level INFO }
+                else {
+                    $findings += [pscustomobject]@{ Kind = 'RepairFailed'; Text = "${p}: a link ($linkType to $to) that an administrator did not make ($why) - removing it FAILED ($removed); remove the link by hand" }
+                }
+                continue
+            }
+            try {
+                $issues = @(Get-InstallItemAclIssue -Security (Get-FileSystemSecurity -Path $p) -Directory:([bool]$item.PSIsContainer) `
+                    -UnderTampered:([bool]$entry.UnderTampered) -NoReadOnlyExemption:$NoReadOnlyExemption -Cache $Cache | ForEach-Object { $_ })
+            }
+            catch {
+                if (& $isGone $p) { Write-Log "$p disappeared during the check - skipped." -Level INFO; continue }
+                $issues = @("its permissions cannot be read by this process ($($_.Exception.Message))")
+            }
+            if ($issues.Count) {
+                $tampered = $true
+                $what     = $issues -join '; '
+                if ($DryRun) {
+                    $kind  = 'Reported'
+                    $state = ''
+                    Write-Log "[DryRun] WOULD make Administrators the owner of $p and reset it to its folder's permissions." -Level INFO
+                }
+                else {
+                    try { $ok = [bool](Reset-ItemToInheritedAcl -Path $p) }
+                    catch { $ok = $false; Write-Log "Could not reset ${p}: $($_.Exception.Message)" -Level WARNING }
+                    if ($ok) { $kind = 'Repaired'; $state = ' - owner reset to Administrators, its own permissions dropped' }
+                    elseif (& $isGone $p) { Write-Log "$p disappeared during the check - skipped." -Level INFO; continue }
+                    else {
+                        $kind   = 'RepairFailed'
+                        $failed = $true
+                        $state  = ' - the reset FAILED (see the warning above); fix it by hand'
+                        if ($item.PSIsContainer) { $state += ', then run the check again: what is in it was NOT checked' }
+                    }
+                }
+                $note = if ($item.PSIsContainer) { 'anything in it may have been changed by that account too' } else { Get-InstallContentNote -Path $p }
+                $findings += [pscustomobject]@{ Kind = $kind; Text = "${p}: $what$state; $note" }
+            }
+        }
+        if (-not $item.PSIsContainer -or $failed) { continue }
+        # Again from the disk, right before listing: a folder its owner turned into a junction since the first
+        # check goes back on the queue, where the link branch removes it - it lies in a tampered folder or was
+        # tampered with itself, so it is never kept.
+        try { $nowLink = [bool]([System.IO.File]::GetAttributes($p) -band $reparse) } catch { $nowLink = $false }
+        if ($nowLink) {
+            if ($isRoot) { $findings += [pscustomobject]@{ Kind = 'RepairFailed'; Text = "$p became a link during the check - not entered; replace it with a real folder" }; continue }
+            try { $pending.Enqueue([pscustomobject]@{ Item = (Get-Item -LiteralPath $p -Force -ErrorAction Stop); UnderTampered = $true }) }
+            catch { $findings += [pscustomobject]@{ Kind = 'RepairFailed'; Text = "$p became a link during the check and cannot be read ($($_.Exception.Message)) - not entered; remove the link by hand" } }
+            continue
+        }
+        try {
+            foreach ($child in @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop)) {
+                $pending.Enqueue([pscustomobject]@{ Item = $child; UnderTampered = ([bool]$entry.UnderTampered -or $tampered) })
+            }
+        }
+        catch {
+            if (& $isGone $p) { Write-Log "$p disappeared during the check - skipped." -Level INFO; continue }
+            $findings += [pscustomobject]@{ Kind = 'RepairFailed'; Text = "the contents of $p cannot be listed ($($_.Exception.Message)) - inspect it by hand" }
+        }
+    }
+    return , @($findings)
+}
+
+function Get-InstallParentExposure {
+    # The install folder is only as safe as the folders above it (issue #165): whoever may delete or rename
+    # C:\Cert, change its permissions or take ownership of it can move C:\Cert\Renewal aside and put a folder
+    # of their own - with their own Renew-Cert.ps1 - where the SYSTEM task looks, whatever the install
+    # folder's own ACL says. A Windows Server C:\ gives BUILTIN\Users only read and create there; a Windows 11
+    # C:\ gives Authenticated Users MODIFY on every new top-level folder, and modify includes delete. Reports
+    # every ancestor below the drive root whose owner is not trusted (the rule of Repair-InstallTreeOwnership:
+    # SYSTEM, Administrators, TrustedInstaller or a DIRECT member of the local Administrators group) or that has
+    # an Allow rule, applying to the folder itself, which grants anyone else delete, delete-child,
+    # change-permissions, take-ownership or generic-all. The texts say what was checked, not "not an
+    # administrator": an administrator only through a domain group - typically whoever created C:\Cert by hand,
+    # owner and CREATOR OWNER grant both - is reported too, and nested membership is not expanded (see
+    # Get-LocalAdministratorSids). Report-only: those folders are not ours to rewrite (C:\Cert also holds
+    # other tools). $Cache is the walk's trust cache
+    # (Test-InstallTrustedSid), so the local Administrators group is listed at most once per run, deadline
+    # included. SHARED VERBATIM (all three scripts).
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [hashtable] $Cache = @{}
+    )
+    $findings  = @()
+    $sidType   = [System.Security.Principal.SecurityIdentifier]
+    # SYSTEM, Administrators, TrustedInstaller - and CREATOR OWNER, which is only ever a template for children.
+    $wellKnown = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464', 'S-1-3-0')
+    # Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership, GENERIC_ALL.
+    $dangerous = [int64](0x10000 -bor 0x40 -bor 0x40000 -bor 0x80000 -bor 0x10000000)
+    $parent    = [System.IO.Path]::GetDirectoryName($Path.TrimEnd('\'))
+    while ($parent -and [System.IO.Path]::GetPathRoot($parent) -ne $parent) {
+        try { $sec = Get-FileSystemSecurity -Path $parent }
+        catch {
+            $findings += "the permissions of $parent cannot be read ($($_.Exception.Message)) - inspect it by hand"
+            break
+        }
+        $owner    = $sec.GetOwner($sidType)
+        $ownerSid = if ($owner) { $owner.Value } else { '' }
+        $trusted  = ($wellKnown -contains $ownerSid) -or (Test-InstallTrustedSid -Sid $ownerSid -Cache $Cache)
+        if (-not $trusted) {
+            $findings += "$parent is owned by $(Get-SidDisplayName -Sid $ownerSid), which is not SYSTEM, TrustedInstaller or a direct member of the local Administrators group (an administrator only through a domain group is not recognised); such an account could replace $Path - make Administrators its owner"
+        }
+        foreach ($rule in @($sec.GetAccessRules($true, $true, $sidType))) {
+            if ($rule.AccessControlType -ne 'Allow') { continue }
+            if ($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+            if ((([int64]$rule.FileSystemRights) -band $dangerous) -eq 0) { continue }
+            $sid     = $rule.IdentityReference.Value
+            if (($wellKnown -contains $sid) -or (Test-InstallTrustedSid -Sid $sid -Cache $Cache)) { continue }
+            $who     = Get-SidDisplayName -Sid $sid
+            $findings += "$parent grants $who '$($rule.FileSystemRights)', and $who is not a direct member of the local Administrators group (membership through a domain group is not recognised); that grant lets it delete or rename the folder and so replace $Path - remove that grant from $parent"
+        }
+        $parent = [System.IO.Path]::GetDirectoryName($parent)
+    }
+    return , @($findings)
+}
+
+function Protect-InstallRoot {
+    # Duty zero of every renewal run and every bootstrap run on Windows (issue #165), BEFORE anything writes
+    # into or trusts a file in the install folder: before the log rotation and the transcript (a planted
+    # junction at log\ would aim SYSTEM's writes and deletes wherever its creator chose), the config, the
+    # secrets and the renewal's self-update. Until #165 C:\Cert\Renewal inherited the ACL of C:\, which lets
+    # any BUILTIN\Users member create files and folders in it and own them. In order, each in its own try so
+    # one failure cannot skip the others: the folders above (Get-InstallParentExposure, report-only); the
+    # folder's own ACL (Set-InstallRootAcl), FIRST, so nothing new can be planted during the walk and a reset
+    # item inherits the protected rules rather than the old open ones; then everything in it
+    # (Repair-InstallTreeOwnership). Raises $EID.InstallAcl when it changes the folder ACL (Information) or
+    # cannot (Warning), and ONE $EID.InstallTamper (Warning) carrying every finding. -ReportOnly (the
+    # renewal's -CheckOnly) behaves like -DryRun: it reports and changes nothing. Returns { Findings;
+    # AclChanged; AclFailed; Notify } - Notify is set when this run changed something, left a repair undone or
+    # kept a link that needs verifying (Kind 'Verify', see Repair-InstallTreeOwnership -WasOpen), which is what
+    # goes off the box (a Teams card from the renewal, the bootstrap telemetry row); a
+    # finding about the folders ABOVE does not set it, because it repeats every night until somebody fixes
+    # those folders and only the local log and event say so. Best-effort: it never throws. No-op on Linux,
+    # where the layout is root-owned 0755/0750/0751 directories no other user can create anything in. It
+    # runs before the transcript starts, and Write-Log is Write-Host - which goes nowhere for a SYSTEM task
+    # with no transcript - so the callers collect every line it writes with -InformationVariable (Write-Host
+    # writes to the information stream) and replay them all into the transcript once it is running.
+    # -Kind PoshAcme (issue #168, through Protect-PoshAcmeHome) protects the Posh-ACME home the same way, with
+    # three differences: the texts name the 'Posh-ACME folder' (Folder in the result, the event, the ops guide
+    # section), the walk takes no read-only grant on trust (-NoReadOnlyExemption: a read grant there is a read
+    # grant on private keys), and selfupdate-state.json is not looked for (it lives in the install folder).
+    # The creator has no event ids for this (it protects only the Posh-ACME home, and 1137 - the one id left in
+    # its range - is reserved by the offboarding spec), so the events are raised only where the script's $EID
+    # table has them. SHARED VERBATIM (all three scripts).
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [switch] $ReportOnly,
+        [ValidateSet('Install', 'PoshAcme')][string] $Kind = 'Install'
+    )
+    $label  = if ($Kind -eq 'PoshAcme') { 'Posh-ACME folder' } else { 'install folder' }
+    $guide  = if ($Kind -eq 'PoshAcme') { 'ops guide, Posh-ACME folder permissions' } else { 'ops guide, Install folder permissions' }
+    $events = $EID.ContainsKey('InstallAcl') -and $EID.ContainsKey('InstallTamper')
+    $result = [pscustomobject]@{ Folder = $label; Findings = @(); AclChanged = $false; AclFailed = $false; Notify = $false }
+    if (-not $IsWindowsHost) { return $result }
+    if ($ReportOnly) { $DryRun = $true }   # a local $DryRun: the helpers below read it, so nothing is changed
+    try {
+        if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+            if ($DryRun) { Write-Log "[DryRun] WOULD protect the permissions of $Path once it exists." -Level INFO }
+            return $result
+        }
+        $findings = @()
+        $cache    = @{}
+        $wasOpen  = $true   # until Set-InstallRootAcl says otherwise: a folder whose ACL cannot be checked counts as open
+        if ((Get-Item -LiteralPath $Path -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            # Protecting a link would protect whatever it points at, and the scripts would still run from there.
+            $findings += [pscustomobject]@{ Kind = 'RepairFailed'; Text = "$Path itself is a link (reparse point), which cert-renewal never creates - left unchanged; replace it with a real folder" }
+            $result.AclFailed = $true   # its own permissions were not protected (the creator stops on this, issue #168)
+        }
+        else {
+            # Assigned first: the function returns , @(...), which @() around the call would nest one level deep.
+            try { $above = Get-InstallParentExposure -Path $Path -Cache $cache; foreach ($f in $above) { $findings += [pscustomobject]@{ Kind = 'Exposure'; Text = [string]$f } } }
+            catch { $findings += [pscustomobject]@{ Kind = 'Exposure'; Text = "the folders above $Path could not be checked ($($_.Exception.Message))" } }
+            $rootOwner = ''
+            try { $o = (Get-FileSystemSecurity -Path $Path).GetOwner([System.Security.Principal.SecurityIdentifier]); if ($o) { $rootOwner = $o.Value } }
+            catch { }
+            try {
+                $acl = Set-InstallRootAcl -Path $Path
+                $wasOpen = [bool]@($acl.Drift).Count
+                $result.AclChanged = [bool]$acl.Changed
+                if ($acl.Failed.Count) {
+                    $result.AclFailed = $true
+                    $msg = "Could not fully protect the permissions of $Path ($($acl.Failed -join '; ')). It had: $($acl.Drift -join '; ')."
+                    Write-Log $msg -Level WARNING
+                    if ($events) { Write-EventLogEntry $EID.InstallAcl Warning $msg }
+                    # A finding too, so it reaches the Teams card and not only the local event log.
+                    $findings += [pscustomobject]@{ Kind = 'RepairFailed'; Text = "${Path}: its permissions could not be protected ($($acl.Failed -join '; ')) - other accounts may still create or change files in it; fix it by hand ($guide)" }
+                }
+                elseif ($acl.Changed) {
+                    $msg = "Protected the permissions of the $label $Path (Administrators + SYSTEM only, inheritance off). It had: $($acl.Drift -join '; ')."
+                    Write-Log $msg -Level SUCCESS
+                    if ($events) { Write-EventLogEntry $EID.InstallAcl Information $msg }
+                }
+                elseif (-not $acl.Drift.Count) { Write-Log "Permissions of $Path are protected (Administrators + SYSTEM only)." -Level DEBUG }
+                if ($rootOwner -and -not (Test-InstallTrustedSid -Sid $rootOwner -Cache $cache)) {
+                    $who = Get-SidDisplayName -Sid $rootOwner
+                    if ($DryRun) { $findings += [pscustomobject]@{ Kind = 'Reported'; Text = "$Path is owned by $who, which is not SYSTEM, TrustedInstaller or a direct member of the local Administrators group" } }
+                    elseif (@($acl.Failed | Where-Object { $_ -like 'owner:*' }).Count) { $findings += [pscustomobject]@{ Kind = 'RepairFailed'; Text = "$Path is owned by $who, which is not SYSTEM, TrustedInstaller or a direct member of the local Administrators group - making Administrators the owner FAILED" } }
+                    else { $findings += [pscustomobject]@{ Kind = 'Repaired'; Text = "$Path was owned by $who, which is not SYSTEM, TrustedInstaller or a direct member of the local Administrators group - Administrators made the owner" } }
+                }
+            }
+            catch {
+                $result.AclFailed = $true
+                Write-Log "Could not check the permissions of ${Path}: $($_.Exception.Message)" -Level WARNING
+                if ($events) { Write-EventLogEntry $EID.InstallAcl Warning "Could not check the permissions of ${Path}: $($_.Exception.Message)" }
+                $findings += [pscustomobject]@{ Kind = 'RepairFailed'; Text = "${Path}: its permissions could not be checked or protected ($($_.Exception.Message)) - fix it by hand ($guide)" }
+            }
+            try { $findings += Repair-InstallTreeOwnership -Path $Path -Cache $cache -WasOpen:$wasOpen -NoReadOnlyExemption:($Kind -eq 'PoshAcme') }
+            catch { $findings += [pscustomobject]@{ Kind = 'RepairFailed'; Text = "the check under $Path did not finish ($($_.Exception.Message))" } }
+            # selfupdate-state.json named by a finding (its owner or rules were repaired, or it was a link): the
+            # account that could write it may have written what is in it too, and a repair fixes permissions,
+            # never content - so it goes back to the default state HERE, in both the renewal and bootstrap.
+            # Otherwise a bootstrap run would repair its owner and the next renewal would find a clean file
+            # and trust what was planted in it. Deleted first: File.Delete removes a link itself, never what
+            # it points at, and nobody else can create the name again now that the folder is protected.
+            # The install folder only: a file of that name in the Posh-ACME home is not the state file.
+            $statePath = Join-Path $Path 'selfupdate-state.json'
+            $named     = @($findings | Where-Object { $Kind -eq 'Install' -and (
+                                                       ([string]$_.Text).StartsWith($statePath + ':', [System.StringComparison]::OrdinalIgnoreCase) -or
+                                                       ([string]$_.Text).StartsWith($statePath + ' ', [System.StringComparison]::OrdinalIgnoreCase)) })
+            if ($named.Count) {
+                if ($DryRun) { Write-Log "[DryRun] WOULD reset $statePath to the default state: the check found it tampered with, so its content is not trusted." -Level INFO }
+                else {
+                    try {
+                        if ([System.IO.File]::Exists($statePath)) { [System.IO.File]::Delete($statePath) }
+                        [System.IO.File]::WriteAllText($statePath, '{ "consecutiveFailures": 0, "lastAttemptUtc": null }')
+                        Write-Log "Reset $statePath to the default state: the check found it tampered with, so its content is not trusted." -Level WARNING
+                    }
+                    catch { Write-Log "Could not reset ${statePath}: $($_.Exception.Message) - delete it by hand." -Level WARNING }
+                }
+            }
+        }
+        if ($findings.Count) {
+            foreach ($f in $findings) { Write-Log "Possible tampering: $($f.Text)" -Level WARNING }
+            $shown = @($findings | Select-Object -First 20 | ForEach-Object { $_.Text })
+            $more  = if ($findings.Count -gt $shown.Count) { "`n... and $($findings.Count - $shown.Count) more (the run transcript lists them all)" } else { '' }
+            if ($events) { Write-EventLogEntry $EID.InstallTamper Warning ("Possible tampering with the cert-renewal {0} {1} ({2} finding(s)):`n{3}{4}" -f $label, $Path, $findings.Count, ($shown -join "`n"), $more) }
+        }
+        $result.Findings = @($findings)
+        $result.Notify   = [bool]@($findings | Where-Object { @('Repaired', 'RepairFailed', 'Verify') -contains $_.Kind }).Count
+    }
+    catch {
+        Write-Log "Could not check the permissions of ${Path}: $($_.Exception.Message)" -Level WARNING
+        if ($events) { Write-EventLogEntry $EID.InstallAcl Warning "Could not check the permissions of ${Path}: $($_.Exception.Message)" }
+    }
+    return $result
+}
+
+function Get-PoshAcmeHomeTarget {
+    # Which folder the Posh-ACME home protection may change (issue #168) - cert-config.SharedPoshAcmePath, else
+    # the platform default - or why it must not. That protection REPLACES a folder's permissions (Windows:
+    # inheritance off, SYSTEM + Administrators only; Linux: 0700 root:root) and resets everything under it,
+    # so aimed at the wrong folder it locks every other account out: C:\ProgramData or a folder other software
+    # shares would break that software. The path is first normalised ('/' and '\', empty and '.' segments, and
+    # on Windows '..' as Win32 resolves it, by the text), then refused when it is
+    #  - not a full local path (Windows: a drive letter and '\' - no share, no \\?\ device path, no ':'
+    #    stream, no wildcard; Linux: absolute);
+    #  - on Linux, a path with a '..' segment: the kernel resolves '..' after following a symbolic link, so the
+    #    text can name a different folder than the one Posh-ACME (handed the raw value) would use;
+    #  - on Windows, a path with a folder name ending in a dot or a space (Win32 strips some of those and not
+    #    others, so 'C:\ProgramData.\' would be C:\ProgramData to Windows but not to a string compare) or a
+    #    short 8.3 name ('C:\PROGRA~1\x' is C:\Program Files\x) - refused rather than resolved, because the
+    #    rules below compare names, and Posh-ACME is handed the path as written;
+    #  - a drive root or '/', a system folder or a folder ABOVE one (C:\Windows, the Program Files folders,
+    #    C:\ProgramData, C:\Users; /etc, /var, /var/lib, /usr, /opt, /home, ...), the install folders or a
+    #    folder above them, or anything INSIDE C:\Windows or the Program Files folders (other software's
+    #    folders) or inside C:\Users (a profile's owner controls the folders above it), or inside /proc, /sys,
+    #    /dev, /run, /boot, /usr, the binary folders, /tmp, /var/tmp and /home (any account can create a name
+    #    there first - a symbolic link, say);
+    #  - a folder whose own name does not contain 'acme' - the "dedicated folder" rule. It is decided by the
+    #    path alone, never by what is in the folder: content can be planted by exactly the accounts this
+    #    shuts out, and a rule they could trip would let them keep the folder open. The defaults
+    #    (C:\ProgramData\Posh-ACME, /var/lib/certrenewal/posh-acme) and the v1 value pass.
+    # Windows: a home inside the install folder (C:\Cert\Renewal) is already covered by that folder's own
+    # protection and check, so InInstallFolder is set and the caller does nothing more for it. Pure (no disk
+    # access), so every rule is tested on every leg. Returns { Path (normalised); Problem ($null when it may be
+    # protected); InInstallFolder }. SHARED VERBATIM (all three scripts).
+    param([object] $Config)
+    $raw    = if ($Config -and $Config.SharedPoshAcmePath) { [string]$Config.SharedPoshAcmePath } else { [string]$SharedPoshAcmeDefault }
+    $result = [pscustomobject]@{ Path = $raw; Problem = $null; InInstallFolder = $false }
+    $layout = Get-PlatformPaths
+    if ($IsWindowsHost) {
+        $cmp = [System.StringComparison]::OrdinalIgnoreCase
+        if ($raw -notmatch '^[A-Za-z]:[\\/]' -or $raw.IndexOf(':', 2) -ge 0 -or $raw.IndexOfAny([char[]]'*?"<>|') -ge 0) {
+            $result.Problem = 'it is not a full local path (a drive letter, then \)'
+            return $result
+        }
+        $sep    = '\'
+        $prefix = $raw.Substring(0, 2).ToUpperInvariant()
+        $segs   = $raw.Substring(3).Split([char[]]'\/')
+        $drive  = if ($env:SystemDrive) { $env:SystemDrive } else { 'C:' }
+        $above  = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, ($drive + '\Users'),
+                    'C:\Windows', 'C:\Program Files', 'C:\Program Files (x86)', 'C:\ProgramData', 'C:\Users')
+        $inside = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, ($drive + '\Users'),
+                    'C:\Windows', 'C:\Program Files', 'C:\Program Files (x86)', 'C:\Users')
+        $install = @($layout.ScriptsDir)
+    }
+    else {
+        $cmp = [System.StringComparison]::Ordinal
+        if (-not $raw.StartsWith('/')) {
+            $result.Problem = 'it is not an absolute path'
+            return $result
+        }
+        $sep    = '/'
+        $prefix = ''
+        $segs   = $raw.Substring(1).Split('/')
+        $above  = @('/etc', '/var', '/var/lib', '/var/log', '/var/tmp', '/usr', '/usr/local', '/opt', '/home', '/root', '/tmp',
+                    '/srv', '/mnt', '/media', '/run', '/boot', '/dev', '/proc', '/sys', '/bin', '/sbin', '/lib', '/lib64')
+        $inside = @('/proc', '/sys', '/dev', '/run', '/boot', '/usr', '/bin', '/sbin', '/lib', '/lib64', '/tmp', '/var/tmp', '/home')
+        $install = @($layout.ScriptsDir, $layout.ConfigDir, $layout.StateDir, $layout.LogDir, $layout.KeyDir, $layout.LiveDir, $layout.ConfigBackups)
+    }
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($seg in $segs) {
+        if ($seg -eq '' -or $seg -eq '.') { continue }
+        if ($seg -eq '..') {
+            if (-not $IsWindowsHost) {
+                $result.Problem = "it has a '..' segment, which Linux resolves through symbolic links rather than by the text - write the path without it"
+                return $result
+            }
+            if ($parts.Count) { $parts.RemoveAt($parts.Count - 1) }
+            continue
+        }
+        if ($IsWindowsHost -and ($seg.EndsWith('.') -or $seg.EndsWith(' '))) {
+            $result.Problem = "it has a folder name ending in a dot or a space ('$seg'), which Windows does not open as written"
+            return $result
+        }
+        if ($IsWindowsHost -and $seg -match '~\d') {
+            $result.Problem = "it uses a short 8.3 name ('$seg'), which hides which folder it really is - write the full name"
+            return $result
+        }
+        $parts.Add($seg)
+    }
+    if (-not $parts.Count) {
+        $result.Problem = 'it is the root of the file system'
+        return $result
+    }
+    $full = $prefix + $sep + ($parts -join $sep)
+    $result.Path = $full
+    # $A is $B itself, or lies somewhere inside $B.
+    $isAt = { param([string] $A, [string] $B) $A.Equals($B, $cmp) -or $A.StartsWith($B + $sep, $cmp) }
+    if ($IsWindowsHost -and (& $isAt $full $layout.ScriptsDir)) {
+        $result.InInstallFolder = $true
+        return $result
+    }
+    foreach ($dir in @($above + $install | Where-Object { $_ })) {
+        $d = ([string]$dir).TrimEnd('\', '/')
+        if (& $isAt $d $full) {
+            $result.Problem = "it is $d, or a folder above it, which holds more than Posh-ACME's files"
+            return $result
+        }
+    }
+    foreach ($dir in @($inside | Where-Object { $_ })) {
+        $d = ([string]$dir).TrimEnd('\', '/')
+        if (& $isAt $full $d) {
+            $result.Problem = "it lies inside $d, which is not a place for it"
+            return $result
+        }
+    }
+    $leaf = $parts[$parts.Count - 1]
+    if ($leaf -notmatch 'acme') {
+        $result.Problem = "its folder name '$leaf' does not contain 'acme', so it is not recognisably a folder of Posh-ACME's own"
+        return $result
+    }
+    return $result
+}
+
+function Protect-PoshAcmeHome {
+    # The Posh-ACME home holds the ACME account key and the private key of every certificate issued here
+    # (cert.key and the .pfx files), so it gets the install folder's protection (issue #168). On Windows,
+    # C:\ProgramData\Posh-ACME inherited the ACL of C:\ProgramData: every BUILTIN\Users member could read the
+    # whole tree - IIS application pools included - and create files and folders in it. This applies
+    # Protect-InstallRoot -Kind PoshAcme to it: the same protected ACL (inheritance off, owner Administrators,
+    # SYSTEM + Administrators full control), the same tamper walk and the same events, with the differences that
+    # function lists for that kind. The two accounts that use the folder keep full control: the SYSTEM renewal
+    # and the creator, which runs elevated as an administrator. On Linux bootstrap creates the default home
+    # 0700 root:root; this re-asserts that mode on the folder the CONFIG names, which bootstrap's layout step
+    # never covered when SharedPoshAcmePath points elsewhere, and reads it back: a mode that did not take (a
+    # path the systemd sandbox keeps read-only, say) is a finding, not a silent WARNING.
+    # The folder comes from Get-PoshAcmeHomeTarget, and one it refuses is never changed: a WARNING, the
+    # InstallAcl event (where the script has it) and a RepairFailed finding, so the refusal reaches the Teams
+    # card. A home that is a link (junction, symbolic link, any reparse point - asked of the disk, so a
+    # dangling one counts) or a file is refused the same way, because changing its permissions would change
+    # what it points at. -Create (the creator, about to write keys) creates a missing folder first - also a
+    # refused one and one inside the install folder, as the creator always did, so a first issuance still
+    # works; a refused one is then left as it is. Otherwise a missing folder is left alone: there is nothing in
+    # it yet, and the creator makes it. -ReportOnly and -DryRun change nothing. Best-effort: never throws.
+    # Returns what Protect-InstallRoot returns ({ Folder; Findings; AclChanged; AclFailed; Notify });
+    # AclFailed means the folder's own permissions are NOT protected (a link, a file, a write that failed, an
+    # error), and the creator stops on it rather than write a key into the folder. A refused path is not
+    # AclFailed: the creator carries on there, as before #168, and every run reports it. SHARED VERBATIM (all
+    # three scripts).
+    param(
+        [object] $Config,
+        [switch] $ReportOnly,
+        [switch] $Create
+    )
+    $result = [pscustomobject]@{ Folder = 'Posh-ACME folder'; Findings = @(); AclChanged = $false; AclFailed = $false; Notify = $false }
+    $quiet  = $ReportOnly -or $DryRun
+    $path   = ''
+    $refuse = {
+        param([string] $Why, [bool] $Unsafe)
+        $msg = "The Posh-ACME folder $path was NOT protected: $Why. Other accounts may still be able to read the keys in it (ops guide, Posh-ACME folder permissions)."
+        Write-Log $msg -Level WARNING
+        if ($EID.ContainsKey('InstallAcl')) { Write-EventLogEntry $EID.InstallAcl Warning $msg }
+        $result.Findings  = @($result.Findings) + @([pscustomobject]@{ Kind = 'RepairFailed'; Text = "${path}: the Posh-ACME folder was NOT protected - $Why; fix it by hand (ops guide, Posh-ACME folder permissions)" })
+        $result.Notify    = $true
+        if ($Unsafe) { $result.AclFailed = $true }
+    }
+    try {
+        $target = Get-PoshAcmeHomeTarget -Config $Config
+        $path   = $target.Path
+        # What is at the path, asked of the disk without following a link (GetAttributes reads the link itself,
+        # and a dangling one too); $null when nothing is there.
+        # Only a path that is truly absent is "nothing there"; any other error (access denied, a bad name, an
+        # I/O error) means the folder could not be looked at, which is reported below rather than skipped.
+        $attr      = $null
+        $attrError = $null
+        try { $attr = [System.IO.File]::GetAttributes($path) }
+        catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { $attr = $null }
+        catch { $attrError = $_.Exception.GetBaseException().Message }
+        if ($null -eq $attr -and -not $attrError -and $Create -and ($target.Problem -or $target.InInstallFolder)) {
+            if ($quiet) { Write-Log "[DryRun] WOULD create the Posh-ACME folder $path." -Level INFO }
+            else {
+                New-Item -ItemType Directory -Path $path -Force -ErrorAction Stop | Out-Null
+                Write-Log "Created the Posh-ACME folder $path." -Level INFO
+            }
+        }
+        if ($target.Problem) {
+            & $refuse "SharedPoshAcmePath is refused, because $($target.Problem)" $false
+            return $result
+        }
+        if ($target.InInstallFolder) {
+            Write-Log "The Posh-ACME folder $path lies inside the install folder, whose own protection and check cover it." -Level DEBUG
+            return $result
+        }
+        if ($attrError) {
+            & $refuse "it could not be read ($attrError)" $true
+            return $result
+        }
+        if ($null -ne $attr -and ($attr -band [System.IO.FileAttributes]::ReparsePoint)) {
+            & $refuse 'it is a link or other reparse point (changing its permissions would change what it points at); replace it with a real folder' $true
+            return $result
+        }
+        if ($null -ne $attr -and -not ($attr -band [System.IO.FileAttributes]::Directory)) {
+            & $refuse 'it is a file, not a folder' $true
+            return $result
+        }
+        if ($null -eq $attr) {
+            if (-not $Create) { return $result }
+            if ($quiet) {
+                Write-Log "[DryRun] WOULD create the Posh-ACME folder $path and protect it$(if (-not $IsWindowsHost) { ' (mode 0700 root:root)' })." -Level INFO
+                return $result
+            }
+            New-Item -ItemType Directory -Path $path -Force -ErrorAction Stop | Out-Null
+            Write-Log "Created the Posh-ACME folder $path." -Level INFO
+        }
+        if (-not $IsWindowsHost) {
+            $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+            if ($item.LinkType -or -not $item.PSIsContainer) {
+                & $refuse 'it is a symbolic link or not a directory (chmod would change what it points at); replace it with a real directory' $true
+                return $result
+            }
+            if ($quiet) {
+                Write-Log "[DryRun] WOULD re-assert mode 0700 root:root on the Posh-ACME folder $path." -Level INFO
+                return $result
+            }
+            Set-FileOwnerAndMode -Path $path -Owner 'root' -Group 'root' -Mode '0700'
+            # Set-FileOwnerAndMode is best-effort (a failure is only a log line), so read the result back. UnixMode
+            # and User are pwsh's own properties on Unix; a value that is not a Unix mode string is not judged.
+            $after = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+            $mode  = [string]$after.UnixMode
+            $user  = [string]$after.User
+            if (($mode -match '^d[rwxsStT-]{9}$' -and $mode -ne 'drwx------') -or ($mode -match '^d[rwxsStT-]{9}$' -and $user -and $user -ne 'root')) {
+                & $refuse "its mode could not be set to 0700 root:root (it is $mode, owner $user)" $true
+            }
+            return $result
+        }
+        return (Protect-InstallRoot -Path $path -Kind PoshAcme -ReportOnly:$quiet)
+    }
+    catch {
+        $why = "the check failed ($($_.Exception.Message))"
+        Write-Log "Could not protect the Posh-ACME folder: $($_.Exception.Message)" -Level WARNING
+        $result.Findings  = @($result.Findings) + @([pscustomobject]@{ Kind = 'RepairFailed'; Text = "${path}: the Posh-ACME folder was NOT protected - $why; fix it by hand (ops guide, Posh-ACME folder permissions)" })
+        $result.Notify    = $true
+        $result.AclFailed = $true
+        return $result
+    }
 }
 
 #region Console UI ------------------------------------------------------------
@@ -720,16 +1804,128 @@ function New-ManifestSigEvent {
 }
 
 function Get-SelfUpdateState {
-    if (Test-Path $SelfUpdateState) {
-        try { return Get-Content $SelfUpdateState -Raw | ConvertFrom-Json } catch { }
+    # selfupdate-state.json lies in the install folder, which other accounts could write to before issue
+    # #165 - so its CONTENT is never trusted: anything but a JSON object is the default state (a file holding
+    # 'null' used to make Invoke-SelfUpdate throw out of its own catch and end the run), a failure count
+    # that is not a whole number >= 0 is 0, and a last attempt that cannot be read or lies in the future is
+    # none (a future time held the circuit breaker open until 24 h after it). Other fields are passed through
+    # as they are; their readers check them. SHARED VERBATIM (renewal + creator).
+    $default = [pscustomobject]@{ consecutiveFailures = 0; lastAttemptUtc = $null }
+    $state   = $null
+    if (Test-Path -LiteralPath $SelfUpdateState) {
+        try { $state = Get-Content -LiteralPath $SelfUpdateState -Raw | ConvertFrom-Json } catch { $state = $null }
     }
-    return [pscustomobject]@{ consecutiveFailures = 0; lastAttemptUtc = $null }
+    if ($state -isnot [System.Management.Automation.PSCustomObject]) { return $default }
+    $count = 0
+    if (-not [int]::TryParse([string]$state.consecutiveFailures, [ref]$count) -or $count -lt 0) { $count = 0 }
+    $at = $null
+    try { if ($state.lastAttemptUtc) { $at = ([datetime]$state.lastAttemptUtc).ToUniversalTime() } } catch { $at = $null }
+    if ($at -and $at -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { $at = $null }
+    $state | Add-Member -NotePropertyName consecutiveFailures -NotePropertyValue $count -Force
+    $state | Add-Member -NotePropertyName lastAttemptUtc -NotePropertyValue $(if ($at) { $at.ToString('o') } else { $null }) -Force
+    return $state
 }
 
 function Save-SelfUpdateState {
+    # -DryRun gates every mutation: the self-update's up-to-date and failure paths call this too, so the gate
+    # is here, once, for every caller. SHARED VERBATIM (renewal + creator).
     param([Parameter(Mandatory)] $State)
+    if ($DryRun) { Write-Log "[DryRun] WOULD save the self-update state to $SelfUpdateState." -Level DEBUG; return }
     try { $State | ConvertTo-Json | Set-Content -Path $SelfUpdateState -Encoding UTF8 }
     catch { Write-Log "Could not save self-update state: $($_.Exception.Message)" -Level DEBUG }
+}
+
+function Get-InstallTamperCardItems {
+    # The lines a tamper card carries (issue #165): this run's findings that go off the box (when it asks for a
+    # notification) plus every line an earlier run could not deliver (installTamperPending in
+    # selfupdate-state.json, as 'Kind|Text'), each once, ordered RepairFailed, then Verify, then Repaired - so
+    # what still needs a person survives the card's cut. Each is { Kind; Text; Earlier }. The state file is in
+    # the install folder, so its lines are data from a file other accounts may have written: only an array of
+    # strings is read, each 'Kind|Text' with a Kind of the three, at most 600 characters (Line, which is also
+    # what is stored and what the duplicate check compares). SHARED VERBATIM (renewal + creator, for
+    # Save-InstallTamperPending).
+    param(
+        [object] $Check,
+        [object] $State
+    )
+    $order = @('RepairFailed', 'Verify', 'Repaired')
+    $max   = 600
+    $all   = @()
+    $seen  = @{}
+    foreach ($f in @(if ($Check -and $Check.Notify) { $Check.Findings })) {
+        $line = "$($f.Kind)|$($f.Text)"
+        if ($line.Length -gt $max) { $line = $line.Substring(0, $max) }
+        if ($order -cnotcontains [string]$f.Kind -or $seen.ContainsKey($line)) { continue }
+        $seen[$line] = $true
+        $all += [pscustomobject]@{ Kind = [string]$f.Kind; Text = [string]$f.Text; Earlier = $false; Line = $line }
+    }
+    # Assigned, not taken from an if-expression: that would unroll a one-line array into a bare string.
+    $stored = $null
+    if ($State) { $stored = $State.installTamperPending }
+    foreach ($line in @(if ($stored -is [System.Array]) { $stored })) {
+        if ($line -isnot [string]) { continue }
+        if ($line.Length -gt $max) { $line = $line.Substring(0, $max) }
+        # IndexOf, not Split('|', 2): on .NET Framework that binds to Split(params char[]) and splits at
+        # every '|' - Windows PowerShell 5.1 then never delivered a line whose text held one.
+        $cut = $line.IndexOf('|')
+        if ($cut -lt 1) { continue }
+        $kind = $line.Substring(0, $cut)
+        if ($order -cnotcontains $kind -or $seen.ContainsKey($line)) { continue }
+        $seen[$line] = $true
+        $all += [pscustomobject]@{ Kind = $kind; Text = $line.Substring($cut + 1); Earlier = $true; Line = $line }
+    }
+    $sorted = @(foreach ($kind in $order) { $all | Where-Object { $_.Kind -eq $kind } })
+    return , $sorted
+}
+
+function Test-SelfUpdateStateFlagged {
+    # Whether this run's install-folder check named selfupdate-state.json itself (its owner or permissions
+    # were repaired, or it is a link): then whoever could write it may have written what is in it too - a
+    # failure count, a pending card line, the hash that holds back a card - so it is not read (issue #165).
+    # SHARED VERBATIM (renewal + creator).
+    param([object] $Check)
+    foreach ($f in @(if ($Check) { $Check.Findings })) {
+        $t = [string]$f.Text
+        if ($t.StartsWith($SelfUpdateState + ':', [System.StringComparison]::OrdinalIgnoreCase) -or
+            $t.StartsWith($SelfUpdateState + ' ', [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+function Get-InstallTamperState {
+    # The state the tamper card reads and writes: selfupdate-state.json, or the default state when this
+    # run's check named that file (Test-SelfUpdateStateFlagged). SHARED VERBATIM (renewal + creator).
+    param([object] $Check)
+    if (Test-SelfUpdateStateFlagged -Check $Check) { return [pscustomobject]@{ consecutiveFailures = 0; lastAttemptUtc = $null } }
+    return Get-SelfUpdateState
+}
+
+function Save-InstallTamperPending {
+    # Remember this run's off-box findings in selfupdate-state.json (installTamperPending) RIGHT AFTER the
+    # check (issue #165), before a card is even tried. On the night the folder is closed its Repaired and
+    # Verify findings exist in that run only - the next run finds a clean folder - so if the card's post
+    # fails, or the run dies before it gets there, the next run still has them to send. Merged with what is
+    # already pending, at most 50 lines, the most important first. Send-InstallTamperNotification clears the
+    # list once the webhook took a card. Nothing under -DryRun or when there is nothing to add. Best-effort:
+    # never throws. The creator calls it too, for its Posh-ACME check (issue #168): it has no Teams card of its
+    # own, so the next renewal's card carries those lines. SHARED VERBATIM (renewal + creator).
+    # When the check named the state file itself, the file is written back as the default state (and this
+    # run's lines) - which also clears a self-update failure count or breaker time nobody can vouch for -
+    # before the self-update reads it.
+    [CmdletBinding()]
+    param([object] $Check)
+    try {
+        if ($DryRun -or -not $Check) { return }
+        $flagged = Test-SelfUpdateStateFlagged -Check $Check
+        if (-not $flagged -and -not $Check.Notify) { return }
+        if ($flagged) { Write-Log "The install-folder check found $SelfUpdateState tampered with: it is reset to the default state (no self-update failure count, no earlier Teams card lines are read from it)." -Level WARNING }
+        $state = Get-InstallTamperState -Check $Check
+        $items = Get-InstallTamperCardItems -Check $Check -State $state
+        $lines = @($items | Select-Object -First 50 | ForEach-Object { $_.Line })
+        $state | Add-Member -NotePropertyName installTamperPending -NotePropertyValue $lines -Force
+        Save-SelfUpdateState $state
+    }
+    catch { Write-Log "Could not keep the install-folder findings for the Teams card: $($_.Exception.Message)" -Level WARNING }
 }
 
 function Backup-CertConfig {
@@ -1599,11 +2795,26 @@ function Install-CertificateToFiles {
         foreach ($name in $wanted.Keys) {
             $src  = [string]$wanted[$name].Source
             $dest = Join-Path $target.Directory $name
-            $tmp  = "$dest.new"
-            Copy-Item -LiteralPath $src -Destination $tmp -Force
-            $mode = if ($wanted[$name].Private) { $target.PrivateMode } else { $target.Mode }
-            Set-FileOwnerAndMode -Path $tmp -Owner $target.Owner -Group $target.Group -Mode $mode
-            Move-Item -LiteralPath $tmp -Destination $dest -Force   # atomic within the directory
+            # An unguessable staging name created by this process (issue #165): a fixed privkey.pem.new could
+            # be created first by anyone allowed to create files in the directory, who would then own the
+            # file the private key is copied into - and, after the move, privkey.pem itself.
+            $tmp  = New-StagingFile -Target $dest
+            try {
+                # Written into the staging file, never Copy-Item over it: Copy-Item keeps the inode but ends with
+                # fchmod to the SOURCE's mode, and Posh-ACME writes cert.key 0644 (only its 0700 home protects
+                # it) - so on Linux the key sat group-readable in the export directory until the chmod below.
+                # WriteAllBytes truncates the file in place: same inode, still New-PrivateUnixFile's 0600.
+                [System.IO.File]::WriteAllBytes($tmp, [System.IO.File]::ReadAllBytes($src))
+                $mode = if ($wanted[$name].Private) { $target.PrivateMode } else { $target.Mode }
+                Set-FileOwnerAndMode -Path $tmp -Owner $target.Owner -Group $target.Group -Mode $mode
+                Move-Item -LiteralPath $tmp -Destination $dest -Force   # atomic within the directory
+            }
+            finally {
+                if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+            }
+            # Windows: exactly the directory's rules (Set-ExportDirectoryAccess above) and nothing the moved
+            # descriptor brought along; Administrators the owner.
+            if ($IsWindowsHost) { Reset-ItemToInheritedAcl -Path $dest | Out-Null }
             Write-Log "  Wrote $dest ($mode)." -Level DEBUG
         }
         Write-Log ("Certificate for {0} deployed to {1} ({2} file(s))." -f $domain, $target.Directory, $wanted.Count) -Level SUCCESS
@@ -1745,8 +2956,10 @@ function Get-OnDiskScriptVersion {
 }
 
 function Save-VerifiedDownload {
-    # Download $Url to a .new.ps1 sibling of $TargetPath, verify sha256 + Authenticode (allow-list),
-    # then atomically Move-Item into $TargetPath. Returns the signer thumbprint. Throws on any failure.
+    # Download $Url to a fresh, unpredictable .ps1 sibling of $TargetPath (New-StagingFile, issue #165),
+    # verify sha256 + Authenticode (allow-list), then atomically Move-Item into $TargetPath and give the
+    # placed file its folder's permissions. Returns the signer thumbprint. Throws on any failure; the staging
+    # file never outlives the call.
     param(
         [Parameter(Mandatory)][string] $Url,
         [Parameter(Mandatory)][string] $ExpectedSha256,
@@ -1755,33 +2968,43 @@ function Save-VerifiedDownload {
     )
     # The download target MUST keep a .ps1 extension: Get-AuthenticodeSignature resolves its signature
     # parser (SIP) from the extension, so a '.new' file always reads as "not signed" and the gate would
-    # refuse every update (the #20 fleet bug; caught by the self-update lab).
-    $newPath = Join-Path (Split-Path $TargetPath -Parent) ([IO.Path]::GetFileNameWithoutExtension($TargetPath) + '.new.ps1')
-    Write-Log "Downloading $Label from $Url" -Level INFO
-    Invoke-WithRetry -OperationName "$Label download" -ScriptBlock { Invoke-WebRequest -Uri $Url -OutFile $newPath -TimeoutSec 30 -UseBasicParsing } | Out-Null
+    # refuse every update (the #20 fleet bug; caught by the self-update lab). Its NAME must be unguessable:
+    # the fixed Create-New-Cert.new.ps1 it used to be could be created - and so owned - by any local user
+    # first, and the move then carried that user's ownership onto the script (issue #165).
+    $newPath = New-StagingFile -Target $TargetPath -KeepExtension
+    $thumb   = $null
+    try {
+        Write-Log "Downloading $Label from $Url" -Level INFO
+        Invoke-WithRetry -OperationName "$Label download" -ScriptBlock { Invoke-WebRequest -Uri $Url -OutFile $newPath -TimeoutSec 30 -UseBasicParsing } | Out-Null
 
-    $hash = (Get-FileHash $newPath -Algorithm SHA256).Hash.ToLower()
-    if ($hash -ne ([string]$ExpectedSha256).ToLower()) {
-        Remove-Item $newPath -Force -ErrorAction SilentlyContinue
-        throw "sha256 mismatch for $Label (downloaded $hash, manifest $ExpectedSha256)"
-    }
-
-    # Authenticode is Windows-only. On Linux the gates are the SIGNED MANIFEST (verified before it was
-    # parsed, issue #23 L0) and the per-file SHA-256 checked just above - so the bytes are still pinned
-    # to a signed statement of what they should be; what is missing is the third, per-file signature.
-    $thumb = $null
-    if ($IsWindowsHost) {
-        $auth = Test-AuthenticodeAllowed -FilePath $newPath
-        if (-not $auth.Allowed) {
-            Remove-Item $newPath -Force -ErrorAction SilentlyContinue
-            Write-EventLogEntry $EID.SelfUpdate Error "Self-update signature refused for ${Label}: $($auth.Reason)"
-            throw "signature refused for $Label ($($auth.Reason))"
+        $hash = (Get-FileHash -LiteralPath $newPath -Algorithm SHA256).Hash.ToLower()
+        if ($hash -ne ([string]$ExpectedSha256).ToLower()) {
+            throw "sha256 mismatch for $Label (downloaded $hash, manifest $ExpectedSha256)"
         }
-        $thumb = $auth.Thumbprint
-    }
 
-    Move-Item -Path $newPath -Destination $TargetPath -Force   # atomic within a filesystem
-    if (-not $IsWindowsHost) {
+        # Authenticode is Windows-only. On Linux the gates are the SIGNED MANIFEST (verified before it was
+        # parsed, issue #23 L0) and the per-file SHA-256 checked just above - so the bytes are still pinned
+        # to a signed statement of what they should be; what is missing is the third, per-file signature.
+        if ($IsWindowsHost) {
+            $auth = Test-AuthenticodeAllowed -FilePath $newPath
+            if (-not $auth.Allowed) {
+                Write-EventLogEntry $EID.SelfUpdate Error "Self-update signature refused for ${Label}: $($auth.Reason)"
+                throw "signature refused for $Label ($($auth.Reason))"
+            }
+            $thumb = $auth.Thumbprint
+        }
+
+        Move-Item -LiteralPath $newPath -Destination $TargetPath -Force   # atomic within a filesystem
+    }
+    finally {
+        # Refused, failed or never moved: the staging file goes, so a refused download is not left behind.
+        if (Test-Path -LiteralPath $newPath) { Remove-Item -LiteralPath $newPath -Force -ErrorAction SilentlyContinue }
+    }
+    if ($IsWindowsHost) {
+        # Owner Administrators, inherit-only: a moved file keeps whatever descriptor it had (issue #165).
+        Reset-ItemToInheritedAcl -Path $TargetPath | Out-Null
+    }
+    else {
         # 0755 root:root: pwsh runs the file, but an unprivileged user must not be able to edit what
         # root executes nightly.
         Set-FileOwnerAndMode -Path $TargetPath -Owner 'root' -Group 'root' -Mode '0755'
@@ -2317,6 +3540,69 @@ function Invoke-BillingUpdate {
     Write-UiResult 'billing updated' -Kind Ok
 }
 
+function ConvertTo-StableExecPath {
+    # Issue #166. SHARED VERBATIM by the renewal, the creator and bootstrap: the rule that WRITES the unit's
+    # ExecStart and the rule that DETECTS a bad one must be the same rule, or they disagree about "pinned".
+    #
+    # A snap lives at /snap/<name>/<revision>/..., and pwsh PREPENDS $PSHOME to PATH at startup, so under a
+    # snap-launched pwsh the first 'pwsh' on PATH - and $PSHOME itself - is that revision's directory. snapd
+    # keeps two revisions, so a unit pinned to one fails with status=203/EXEC at the second refresh after it
+    # was written, before pwsh starts: no log, no event, no card, no telemetry. A production box went seven
+    # weeks like that. /snap/<name>/current is snapd's stable symlink to the active revision, verified to
+    # start the renewal under the unit's full sandbox on that box. A revision is digits, or x<digits> for a
+    # sideloaded snap. /snap/bin/pwsh (the 'snap run' launcher) is NOT used: it was never shown to work
+    # under ProtectSystem=strict, and 'current' was.
+    #
+    # Deliberately not rewritten: /opt/microsoft/powershell/7 (the tarball/package directory is per MAJOR
+    # version, and the package's /usr/bin/pwsh symlink is preferred over it anyway), and versioned
+    # $PSHOME directories of installs that are not supported for this root service (a dotnet global tool,
+    # Homebrew on Linux). Pure, so both legs test it.
+    #
+    # RHEL-family snapd mounts snaps under /var/lib/snapd/snap (/snap is only a symlink there), so a
+    # resolved $PSHOME can arrive in that long form; it is normalised the same way and keeps its own root.
+    # Case-sensitive on purpose (-creplace): Linux paths are, and /SNAP/... or X12 is not a snap revision.
+    param([string] $Path)
+    if ([string]::IsNullOrEmpty($Path)) { return $Path }
+    return ($Path -creplace '^((?:/var/lib/snapd)?/snap)/([^/]+)/x?[0-9]+(?=/|$)', '$1/$2/current')
+}
+
+function Get-PinnedExecStart {
+    # Issue #166. SHARED VERBATIM by the renewal, the creator and bootstrap. Given a unit file's TEXT, the
+    # executable of the first ExecStart= line that ConvertTo-StableExecPath would change - one pinned to a
+    # snap revision - or $null. Skips the prefix characters systemd allows before the path (-@:+!), an
+    # optional opening quote, comment lines, and the empty 'ExecStart=' reset form.
+    param([string] $UnitText)
+    foreach ($line in ($UnitText -split "`r?`n")) {
+        if ($line -match '^\s*ExecStart\s*=\s*[-@:+!]*"?([^\s"]+)') {
+            $exe = $Matches[1]
+            if ((ConvertTo-StableExecPath -Path $exe) -cne $exe) { return $exe }
+        }
+    }
+    return $null
+}
+
+function Get-SystemdPinnedExecStart {
+    # Issue #166. SHARED VERBATIM by the renewal, the creator and bootstrap. Asks systemd for the EFFECTIVE
+    # ExecStart of the unit - the main file and every drop-in merged, wherever the unit lives, with quoting
+    # and the -@:+! prefixes already parsed - instead of reading one file, because a drop-in that sets
+    # ExecStart= overrides the file both the heal and the detector would otherwise read. The answer's
+    # 'path=' field is exactly the binary systemd will exec:
+    #   { path=/snap/powershell/414/opt/powershell/pwsh ; argv[]=... ; ignore_errors=no ; ... }
+    # Returns that path when it is pinned to a snap revision, '' when systemd answered and nothing is
+    # pinned, and $null when systemd could not be asked or knows no such unit (no systemctl, not booted
+    # with systemd, a dev box) - so a caller can fall back to reading the unit file. Never throws.
+    param([string] $Unit = 'certrenewal.service')
+    try {
+        $answer = @(& systemctl show -p ExecStart --value $Unit 2>$null)
+        if ($LASTEXITCODE -ne 0) { return $null }
+        $paths = @([regex]::Matches(($answer -join "`n"), 'path=([^\s;]+)') | ForEach-Object { $_.Groups[1].Value })
+        if ($paths.Count -eq 0) { return $null }
+        foreach ($p in $paths) { if ((ConvertTo-StableExecPath -Path $p) -cne $p) { return $p } }
+        return ''
+    }
+    catch { return $null }
+}
+
 function Get-SystemdWritablePaths {
     # The ReadWritePaths set for certrenewal.service, DERIVED FROM cert-config.json (issue #23 L4).
     # ProtectSystem=strict mounts the whole hierarchy read-only, so every directory the nightly run writes
@@ -2438,7 +3724,7 @@ function New-SystemdRenewalUnits {
     # ships it as a STABLE SYMLINK, so it keeps working after an upgrade that moves the real binary
     # (/opt/microsoft/powershell/7-lts -> .../7), whereas PATH can resolve straight past it to the
     # versioned directory and pin a unit that breaks silently at 03:00. PATH is the fallback, and it is
-    # what covers the layouts with no such symlink - a snap install is /snap/bin/pwsh.
+    # what covers the layouts with no such symlink.
     if (-not $PwshPath) {
         $PwshPath =
             if (Test-Path -LiteralPath '/usr/bin/pwsh') { '/usr/bin/pwsh' }
@@ -2449,6 +3735,10 @@ function New-SystemdRenewalUnits {
                 else { '/usr/bin/pwsh' }
             }
     }
+    # ...and never a snap REVISION (issue #166). On a snap box both fallbacks above answer
+    # /snap/powershell/<revision>/opt/powershell/pwsh, because pwsh puts its own $PSHOME first on PATH, and
+    # that path disappears at the second snap refresh. Applied to every source, -PwshPath included.
+    $PwshPath = ConvertTo-StableExecPath -Path $PwshPath
     # The sandbox below is only as correct as the config it was rendered from, so read the CURRENT config
     # when the caller did not hand one over. Best-effort: a first bootstrap has no cert-config.json yet and
     # simply gets the four layout directories.
@@ -2516,10 +3806,16 @@ WantedBy=timers.target
 "@
     $servicePath = "$UnitDir/certrenewal.service"
     $timerPath   = "$UnitDir/certrenewal.timer"
+    # Issue #166: the unit is rewritten on every run, so the normalisation above is what HEALS a box whose
+    # existing unit is pinned to a snap revision. Read the old one first only to say so - best-effort, a
+    # first install has nothing to read.
+    $oldPinned = $null
+    try { if (Test-Path -LiteralPath $servicePath) { $oldPinned = Get-PinnedExecStart -UnitText ([IO.File]::ReadAllText($servicePath)) } } catch { $oldPinned = $null }
 
     if ($DryRun) {
         Write-Log "[DryRun] WOULD write $servicePath + $timerPath, systemctl daemon-reload, and enable --now certrenewal.timer (daily 03:00 +up to 1h jitter, Persistent)." -Level INFO
         Write-Log "[DryRun] The unit WOULD sandbox the run with ProtectSystem=strict and ReadWritePaths=$rwPaths." -Level INFO
+        if ($oldPinned) { Write-Log "[DryRun] WOULD replace the snap-revision ExecStart $oldPinned with $PwshPath (issue #166)." -Level WARNING }
         return $true
     }
     try {
@@ -2536,6 +3832,18 @@ WantedBy=timers.target
 
         Write-Log "systemd timer 'certrenewal.timer' enabled (daily 03:00, up to 1h jitter)." -Level SUCCESS
         Write-EventLogEntry $EID.TaskRegistered Information "systemd timer certrenewal.timer enabled"
+        # Issue #166: judge the heal by what systemd will RUN, not by the file just written - a drop-in
+        # in certrenewal.service.d that sets ExecStart= overrides this file, and claiming a heal there
+        # would be the very silence this issue is about. $null = systemd could not be asked; then the
+        # file is all there is to go on.
+        $stillPinned = Get-SystemdPinnedExecStart
+        if ($stillPinned) {
+            Write-Log "certrenewal.service now names $PwshPath, but systemd still runs ${stillPinned}: a drop-in in $UnitDir/certrenewal.service.d/ overrides ExecStart (systemctl cat certrenewal.service shows which). Change it to the /current/ path, then systemctl daemon-reload - until then a snap refresh stops every renewal on this box (issue #166)." -Level WARNING
+        }
+        elseif ($oldPinned) {
+            Write-Log "Replaced the snap-revision ExecStart $oldPinned with $PwshPath. The old unit would have stopped every renewal on this box (status=203/EXEC) once a snap refresh removed that revision (issue #166)." -Level SUCCESS
+            Write-EventLogEntry $EID.UnitExecHealed Information "certrenewal.service ExecStart moved off snap revision path $oldPinned to $PwshPath"
+        }
         return $true
     }
     catch {
@@ -2902,34 +4210,30 @@ function Test-CaaRecordForLetsEncrypt {
 
 function Initialize-PoshAcme {
     # Prepare the shared Posh-ACME store the SYSTEM renewal task also reads: ensure the modules are
-    # present (hard error if not - same discipline as Connect-SecretsVault, no auto-install), create
-    # the shared dir with a SYSTEM FullControl ACL, point POSHACME_HOME at it, and import Posh-ACME.
-    # Returns the resolved shared path. DryRun-gated for the dir/ACL creation.
+    # present (hard error if not - same discipline as Connect-SecretsVault, no auto-install), create and
+    # protect the shared dir (issue #168), point POSHACME_HOME at it, and import Posh-ACME.
+    # Returns the resolved shared path. DryRun-gated for the dir creation and protection.
     param([object] $Config)
     foreach ($m in 'Posh-ACME', 'DnsClient-PS') {
         if (-not (Get-Module -ListAvailable -Name $m)) { throw "Required module '$m' is not installed (Install-Module $m)." }
     }
     $sharedPath = if ($Config -and $Config.SharedPoshAcmePath) { [string]$Config.SharedPoshAcmePath } else { $SharedPoshAcmeDefault }
 
-    if (-not (Test-Path $sharedPath)) {
-        if ($DryRun) { Write-Log "[DryRun] WOULD create shared Posh-ACME directory $sharedPath." -Level INFO }
-        else { New-Item -ItemType Directory -Path $sharedPath -Force | Out-Null; Write-Log "Created shared Posh-ACME directory $sharedPath." -Level INFO }
-    }
-    # SYSTEM needs FullControl so the daily renewal task (runs as SYSTEM) can read the account + order state.
-    # Windows only (#138): on Linux the renewal runs as root, the directory is 0700 root:root, and bootstrap
-    # re-asserts that mode on every run. The ACL cmdlets do not exist there, so this used to print a
-    # 'Get-Acl is not recognized' WARNING on every Linux [A]dd.
-    if ($IsWindowsHost -and -not $DryRun -and (Test-Path $sharedPath)) {
-        try {
-            $acl = Get-Acl $sharedPath
-            $systemSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')   # NT AUTHORITY\SYSTEM
-            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                $systemSid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
-            $acl.SetAccessRule($rule)
-            Set-Acl -Path $sharedPath -AclObject $acl
-            Write-Log "  Granted SYSTEM FullControl on $sharedPath (shared Posh-ACME store)." -Level DEBUG
-        }
-        catch { Write-Log "Could not set SYSTEM ACL on ${sharedPath}: $($_.Exception.Message)" -Level WARNING }
+    # issue #168: create the folder if it is missing and protect it BEFORE Posh-ACME is imported and writes an
+    # account or a private key into it - on Windows the install folder's ACL (inheritance off, owner
+    # Administrators, SYSTEM + Administrators full control) and its tamper walk, on Linux 0700 root:root. The
+    # SYSTEM renewal and this script, which runs elevated, both keep full control. It replaces the explicit
+    # SYSTEM grant this function used to add through Set-Acl: SYSTEM is in the protected ACL, and a folder
+    # Get-PoshAcmeHomeTarget refuses is created if missing but otherwise left as it is (and reported). The
+    # creator has no Teams card, so the findings are kept in the state file and the next renewal's card carries
+    # them. Unlike the nightly run this one STOPS when the folder's own permissions are not protected
+    # (AclFailed: it is a link, a file, or the write failed): it is about to write an account key and a private
+    # key into it, and an operator is watching. A refused path does not stop it - that is the operator's own
+    # configuration, reported on every run.
+    $poshCheck = Protect-PoshAcmeHome -Config $Config -Create
+    Save-InstallTamperPending -Check $poshCheck
+    if ($poshCheck.AclFailed) {
+        throw "The Posh-ACME folder could not be protected (see the warnings above), so no ACME account or private key is written into it. Fix it (ops guide, Posh-ACME folder permissions) and run again."
     }
 
     $env:POSHACME_HOME = $sharedPath
@@ -4372,8 +5676,8 @@ exit $exitCode
 # SIG # Begin signature block
 # MIIeDwYJKoZIhvcNAQcCoIIeADCCHfwCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCiFILnmUzghRln
-# uyAsP50KoImyGSAxQSYYa5BRR+RUQaCCF6gwggRqMIIC0qADAgECAhA9a+7a4tnR
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCayu4TKbja7GHf
+# HQ12fMW1PrwVsNWG2ETo23jeQs5dBaCCF6gwggRqMIIC0qADAgECAhA9a+7a4tnR
 # tULR4ioNgMJCMA0GCSqGSIb3DQEBCwUAME0xCzAJBgNVBAYTAk5PMREwDwYDVQQK
 # DAhJdGVhbSBBUzErMCkGA1UEAwwiSXRlYW0gQVMgQ2VydC1SZW5ld2FsIENvZGUg
 # U2lnbmluZzAeFw0yNjA2MDQxMTQyMTJaFw0zNjA2MDQxMTUyMTJaME0xCzAJBgNV
@@ -4504,31 +5808,31 @@ exit $exitCode
 # bSBBUyBDZXJ0LVJlbmV3YWwgQ29kZSBTaWduaW5nAhA9a+7a4tnRtULR4ioNgMJC
 # MA0GCWCGSAFlAwQCAQUAoIGEMBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJ
 # KoZIhvcNAQkDMQwGCisGAQQBgjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQB
-# gjcCARUwLwYJKoZIhvcNAQkEMSIEICZ+qA/agTLzo9Wgg1paVdyDOj8+Qiq6Mu2k
-# zGfvN3gXMA0GCSqGSIb3DQEBAQUABIIBgBakpWjSCbUBinWc4ne7YLeWg4HUFF+9
-# e0xMaBfahQ5MY7H2tAQ8zSMnz69im3p+HsRXTmzEIbfrkhQOiW/zO/+S+8oABIbf
-# staJ3fbuN5izSjfrGDI4slkMO7FfKwII/VaxMMvkOtOBLoYa0fAL9i6/oQryg2fl
-# Lpr2MjP8vi1fcQijbytt1WbZMbNz7j4PozjR8QpvGmsNxcViGe3I2pbq7oMR4jIU
-# q0lXOV14mSR5qAqEzkwx9fXXSxXgll/1hpZYEL7xG9Zog20XGDSYJVdpcXY6z0F9
-# i2uprCc4lxud6fgb88uzFyzuQnBMeL8Xh1Bx5q0VemFzr1+83iIkcR1EIeNekAgk
-# galwxs4KEQuhPdJERqPVIgQVlrNPdU6eOVdccUveAzGZD+Pa3Sh1q7LyZAMnb4YU
-# zQmO1hTR5LRzIoO9WRXvEuV+cDgrPkFVxfwX5sQo1RITpI8tHBbverCZMrDU2nrG
-# Zv9CTo5NQvi5FcjXhs13Qps3CwR/J67ZhqGCAyYwggMiBgkqhkiG9w0BCQYxggMT
+# gjcCARUwLwYJKoZIhvcNAQkEMSIEIGy21qa3fYNqtaS5x20WA8vIcZYztTsTWTPU
+# AReUeThMMA0GCSqGSIb3DQEBAQUABIIBgHkRT1IoSWmV2Gr3kz7fsIgEKYrXMmHQ
+# l8AiFi+7oGESl+FgitLGkL4LkkoDIMpFUDEndiMu9wcmtZFykO+04YiqqgqoCTPy
+# kPG0pcqcPpqUGw0jhTlAig2d6pQsCJknu278vw3LyfssSBBH6HGEeZlysMm6cGEf
+# 7dWluZFfmEqotTlTgDYCS+tK+hm0VrgLucM78kRC5fmHa6+2sMzxtgW4oVbE4zpT
+# KuGtWw2L/miZUL1kocipE1RKylrVjvod4y3qJeJqqYT88QH+Dd6+UXwCwIS5shp7
+# +4l1/g6tHhorxGz2lKXkIBSlIfQVTd7EpInHiDWrbPGINPnqMxtGf7Yde7zZKWKO
+# heFgRNlZ28XJMh8L8pWFqvoa5bjFZQdMS3ctY6xMUfuDQNAZc4GBaQpJyGz1xoPW
+# +PIcU6e/mf5ESq+BaGxOOejP/v08wYlaqnpl8/KtlYRwkGgKtFrWFI7pad+FdFYt
+# 5euMfdTY6LUWjeCWvrUz93FzpMAW13lvIaGCAyYwggMiBgkqhkiG9w0BCQYxggMT
 # MIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5j
 # LjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNB
 # NDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUwDQYJYIZIAWUD
 # BAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqGSIb3DQEJBTEP
-# Fw0yNjEyMDMxMDIzNDlaMC8GCSqGSIb3DQEJBDEiBCD9HKq+0pOFSxyvrIjA/J8R
-# VJxC1J7YrUbqwYlwIIAbATANBgkqhkiG9w0BAQEFAASCAgAu5p4gOOLc8wlklOgu
-# dZqPx2C5a5Ukmw18La3kCaC4AJFNEQY0tr0vOGYZdMsNE3ifQ3fjnzBJPj6PdRs3
-# SMMU48C12F4MBCaUHLL+dx3uZjf5tlvdAwAd3BNO5zXWx/nb03trZ0R9duSmEdUB
-# cfU11b9kO3RhgI1T7KKYOYJZOq5hK0RbYyFuXwxJAeXDUZZhRU8gHcEgvzdp56of
-# u1WkvjX5FSgLvr3CEUu4AC3EYiPvxnOTGGd119OdOfNdQYLcNy63WKHmWmfWmk9N
-# GZb/wypi4p0CcYCAMp3VIJAFJXLJj6zSLaZHPgXvYWLhfM6W8VdpkDR4OUNhPSyU
-# C2NiggB0VAfj/MO5QiRVsTwOODkfFiMgktM/yQm8pE7oS0UrGELRiEn1b7oHYg+7
-# Pdk5l8FuO4+4yvXZ0h5hinjRzz/xcSVTQRbL0798jK1P9j2MGu/CGtkTIpHJOptH
-# +BM3JdxM5cI+RQ9UV19v0VjM08p86d7gO317TRfSBPRgiPiCuHpQPEH2P9zUkQ6s
-# rz2rhA3hjaWNLfoRa9nbEVHs0Gt7atK6/awGNVdLD85opS6OIVgh8oYeKStTcb+i
-# c2l10ll3JukYuOnC+QqFfW8+IAkj5zbdvt43kW1mrGjemnLb0/ffX6cQiuoYPmZt
-# sMeyZwaAl6dfsc5wVhBKf9GAHA==
+# Fw0yNjEyMTcxNTE1NTJaMC8GCSqGSIb3DQEJBDEiBCDWUmXVFptJeyblg8P4hITw
+# WWteYBKpZC8PfJc9h5dNBTANBgkqhkiG9w0BAQEFAASCAgB+0rVS/rHhk3a3A50Y
+# bjdbnC7u3wnn24EGjOMA76j/0ynavwsoxGJsj+ozW4NhkCVim75ClrFGJSny5XVM
+# hp8K+aEMFSQ+dNodxFd9o6yT6XGZ7ry1apukx/BB28KkxcX0lCIvV24jeLkaR0qf
+# ahCyhVcWazpAD38NJahe3yD5kFi9MxSvIfiiyUGxp6nDz34gEnVJKJIdG2P1ZAMx
+# wsjt59nQXetYvKkS6JtVbfHN6bB5AnIwlFXwRDUZFLqx+J+QBt230n92LZM/O17f
+# R1PYQe1vu0Q1fWx9ah2JKsO3FX5mSGE2BVDKMsSZA4aJ2E2sLOUGsnDve5utOc+N
+# Xel6E2Nl91D1q30wf4CVhqGWdtaaF5lWv/K/D2kgUBg0b4vbiXFvIbH+PYhROD/j
+# mFctI89rKHV4w94ik5Br10g3/DKoQNpxm4+1ZHhTkxLHXgeX8qLcmjze+s7zwQu8
+# fktZ2hgizikzNA8veJ7SlWGHvQanzuA/GHjB5Z5h5ZnQ5wFcYJpUZMTZCpBgIup1
+# MJ3cquB11REvdymQQSSbl/ahXb5Btl1n07OzB6kV5GR2JK4OdTgEdHUI5rtf8RAk
+# yQfi9t3iuTE25Nk/rziWJLHfmRsvVMjV32suFiJxKLlImchUuJjQt1dFtLbbfdHS
+# NOtS9v/H3jppMcjkYTV6CYQqyQ==
 # SIG # End signature block
