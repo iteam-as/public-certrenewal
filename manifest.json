@@ -1,30 +1,30 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-17T15:15:55Z",
+  "updatedAt": "2026-12-18T13:53:39Z",
   "creator": {
-    "version": "2.15.0",
+    "version": "2.16.0",
     "url": "https://raw.githubusercontent.com/iteam-as/public-certrenewal/main/Create-New-Cert.ps1",
-    "sha256": "931cc93111fc484c657964ae0de89905028ed5a670c38edb19d0cbf04ec15508"
+    "sha256": "c96f12da0e0eb829e62798fb41901cb4e78d640a591e0bb2481b2e9c0d198464"
   },
   "renewal": {
-    "version": "2.15.0",
+    "version": "2.16.0",
     "url": "https://raw.githubusercontent.com/iteam-as/public-certrenewal/main/Renew-Cert.ps1",
-    "sha256": "e555f83a87a376203274ed839d6442ba98702772c72db24a5339e9e17cdf8b28"
+    "sha256": "a4a896d64d05a940bf95532e1b50d810ceba0b45747568d2b742015e0b24a5d7"
   },
   "bootstrap": {
-    "version": "2.15.0",
+    "version": "2.16.0",
     "url": "https://raw.githubusercontent.com/iteam-as/public-certrenewal/main/bootstrap.ps1",
-    "sha256": "e2abb6bfe16112f5f90c997f04b124bf06f440c7ecb6e6e634dda5dc72239dff"
+    "sha256": "7714c59da2e4cbb462ea944be8a49f40c0eb67cc255309264aa0db042dd3096e"
   },
   "appProxySetup": {
-    "version": "2.15.0",
+    "version": "2.16.0",
     "url": "https://raw.githubusercontent.com/iteam-as/public-certrenewal/main/Setup-AppProxy.ps1",
-    "sha256": "4b0ae9f7ef3c3f7a3a8f26599506cc484895806d482dc13b56bd5ce88d3c5a82"
+    "sha256": "5ff2b33c04bd268b78ff01e2dd70d8a8a9c7a44dfb5e75ab6651d0f2613c4249"
   },
   "linuxInstaller": {
-    "version": "2.15.0",
+    "version": "2.16.0",
     "url": "https://raw.githubusercontent.com/iteam-as/public-certrenewal/main/install.sh",
-    "sha256": "6dedd36984bcef7086b3275702ad70ce57fcd84a18963323dd840884b58f59ce"
+    "sha256": "c2f034de15a86b7bfd79c2f7345ac433c2de6c7d677985c4aabe99c17255b043"
   },
   "docs": {
     "url": "https://github.com/iteam-as/public-certrenewal#readme"

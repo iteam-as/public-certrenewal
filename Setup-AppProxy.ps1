@@ -37,7 +37,8 @@
   public copy by hand. It shares the platform block (Write-Log, the journald transport,
   Write-EventLogEntry, Test-IsElevated, Get-PlatformPaths, $IsWindowsHost) with the three core scripts
   BYTE-FOR-BYTE under the diff-able rule, enforced by tests/ManifestSignature.Tests.ps1 - it is the
-  fourth script in that test as of #23 L3 (D10). Its own Get-CertConfig / Backup-Config / Save-Config
+  fourth script in that test as of #23 L3 (D10); since #173 that includes the file-staging helpers
+  (New-StagingFile, New-PrivateUnixFile) the Linux auth credential is written through. Its own Get-CertConfig / Backup-Config / Save-Config
   deliberately do NOT match the core's: they are keyed on this script's -ConfigPath and are
   telemetry-free by design (the renewal owns the telemetry path). Event IDs: 1300-1350.
 #>
@@ -56,7 +57,7 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 # CI replaces 'DEV' with the release tag (e.g. 2.7.0) at publish time.
-$ScriptVersion = '2.15.0'
+$ScriptVersion = '2.16.0'
 
 # The shared Entra app (one per tenant) the fleet authenticates as to update App Proxy certs.
 $AppName = 'AppProxy-Certificate-Updater'
@@ -338,6 +339,56 @@ function Set-RestrictedFileAccess {
         Write-Log "  Restricted ACL on cert-secrets.json (Administrators + SYSTEM only)." -Level DEBUG
     }
     catch { Write-Log "Could not restrict access on ${Path}: $($_.Exception.Message)" -Level WARNING }
+}
+
+function New-PrivateUnixFile {
+    # Linux only (issue #165): create a new, empty file that is 0600 from the instant it exists - the mode
+    # is part of the open(2) call (FileStreamOptions.UnixCreateMode, .NET 7+, so pwsh 7.4 on the Linux
+    # floor), so no other account can ever open it, not even for a moment. CreateNew, like New-StagingFile:
+    # an existing file is never reused. Never called on Windows; no type literals, so Windows PowerShell 5.1
+    # (.NET Framework has no such type) parses and loads this function and simply never runs it. Its own
+    # function so the tests that drive the Linux branches on Windows can stand in for it.
+    # SHARED VERBATIM (all four scripts; Setup-AppProxy stages the auth credential with it, #173).
+    param([Parameter(Mandatory)][string] $Path)
+    $options = New-Object -TypeName 'System.IO.FileStreamOptions'
+    $options.Mode           = 'CreateNew'
+    $options.Access         = 'Write'
+    $options.Share          = 'None'
+    $options.UnixCreateMode = 'UserRead, UserWrite'
+    [System.IO.File]::Open($Path, $options).Dispose()
+}
+
+function New-StagingFile {
+    # Create a fresh, empty, UNPREDICTABLE sibling of $Target to write into before it is moved into place,
+    # and return its path (issue #165). A fixed staging name (Renew-Cert.new.ps1, privkey.pem.new) let anyone
+    # who could create files in the folder create that name first: they then OWNED the file, the download
+    # overwrote its contents but kept their security descriptor, and the same-volume Move-Item carried that
+    # descriptor onto the script SYSTEM runs. A random GUID cannot be planted ahead of time, and
+    # FileMode.CreateNew fails rather than reuse a file that is somehow there already, so whatever is moved is
+    # always a file THIS process created. -KeepExtension keeps the target's extension last, because
+    # Get-AuthenticodeSignature picks its signature parser from the extension: a downloaded script must still
+    # end in .ps1.
+    # SHARED VERBATIM (all four scripts; Setup-AppProxy stages the auth credential with it, #173).
+    param(
+        [Parameter(Mandatory)][string] $Target,
+        [switch] $KeepExtension
+    )
+    # [IO.File] resolves a relative path against the PROCESS directory, not the PowerShell location.
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Target)
+    $dir  = [System.IO.Path]::GetDirectoryName($full)
+    $name = [System.IO.Path]::GetFileName($full)
+    $tag  = [guid]::NewGuid().ToString('N')
+    $leaf = if ($KeepExtension) { '{0}.{1}.new{2}' -f [System.IO.Path]::GetFileNameWithoutExtension($name), $tag, [System.IO.Path]::GetExtension($name) }
+            else { '{0}.{1}.new' -f $name, $tag }
+    $path = [System.IO.Path]::Combine($dir, $leaf)
+    # Linux: owner-only from the moment it exists (New-PrivateUnixFile): created under the umask it would be
+    # 0644, and a chmod right after creating it is not enough, because a descriptor another account opened
+    # in between stays valid and reads what is written later. It stays 0600 only if the caller WRITES into it
+    # ([IO.File]::WriteAllBytes, or Invoke-WebRequest -OutFile, which truncates in place): Copy-Item over it
+    # ends with fchmod to the SOURCE's mode - 0644 for a key Posh-ACME wrote - so callers must not use it.
+    if ($IsWindowsHost) { [System.IO.File]::Open($path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None).Dispose() }
+    else { New-PrivateUnixFile -Path $path }
+    return $path
 }
 
 function Test-HostInteractive {
@@ -684,10 +735,17 @@ function New-AuthCertificatePem {
     # identically and one rotation threshold fits both.
     #
     # The CERTIFICATE goes FIRST in the file, then the PKCS#8 key: CreateFromPemFile takes the FIRST
-    # certificate it finds, and bootstrap already documents that trap for telemetry-sp.pem. Written
-    # temp-then-move inside the same directory (atomic, never briefly world-readable) and locked 0600
-    # root:root by the shared Set-RestrictedFileAccess - no new helper, and the same mode as every other
-    # credential on the box.
+    # certificate it finds, and bootstrap already documents that trap for telemetry-sp.pem.
+    #
+    # Staged, written in place, then moved (issue #173 - the pattern #165/#167 gave the Files export). The
+    # key used to go to a FIXED "$Path.tmp" created under the umask (0644) and chmodded afterwards: only the
+    # 0700 keys/ directory kept other accounts out, and anyone able to create files there could create the
+    # .tmp first and own the file the private key was written into. New-StagingFile gives a GUID name made
+    # with CreateNew - never an existing file - and on Linux New-PrivateUnixFile makes it 0600 in the open(2)
+    # call itself. WriteAllBytes truncates it in place (same inode, still 0600); Copy-Item over it would
+    # end with the source's mode. Set-RestrictedFileAccess then sets 0600 root:root (Windows: Administrators
+    # + SYSTEM) before the same-directory move, and again on the final name. A failed write or move removes
+    # the staging file, and the error goes to the caller. Nothing here logs key material.
     #
     # Returns the RELOADED certificate, so the caller cannot tell the two platforms apart: everything
     # downstream (thumbprint, GetCertHash, Export) works on an X509Certificate2 either way.
@@ -706,10 +764,15 @@ function New-AuthCertificatePem {
         $now  = [DateTimeOffset]::UtcNow
         $cert = $req.CreateSelfSigned($now.AddMinutes(-5), $now.AddYears(2))
         $pem  = $cert.ExportCertificatePem() + "`n" + $rsa.ExportPkcs8PrivateKeyPem() + "`n"
-        $tmp  = "$Path.tmp"
-        [System.IO.File]::WriteAllText($tmp, $pem)
-        Set-RestrictedFileAccess -Path $tmp
-        Move-Item -LiteralPath $tmp -Destination $Path -Force
+        $stage = New-StagingFile -Target $Path
+        try {
+            [System.IO.File]::WriteAllBytes($stage, [System.Text.Encoding]::ASCII.GetBytes($pem))
+            Set-RestrictedFileAccess -Path $stage
+            Move-Item -LiteralPath $stage -Destination $Path -Force
+        }
+        finally {
+            if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
+        }
         Set-RestrictedFileAccess -Path $Path
         return [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPemFile($Path)
     }
@@ -1129,8 +1192,8 @@ exit $exitCode
 # SIG # Begin signature block
 # MIIeDwYJKoZIhvcNAQcCoIIeADCCHfwCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBJeQoufp0Yz209
-# otjDAGVOHW1TSkfy4765Dhje1/OzU6CCF6gwggRqMIIC0qADAgECAhA9a+7a4tnR
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBmGqBTDGo0g6ng
+# cRVlAj+MpljROXejxX/OgxdiJQFnA6CCF6gwggRqMIIC0qADAgECAhA9a+7a4tnR
 # tULR4ioNgMJCMA0GCSqGSIb3DQEBCwUAME0xCzAJBgNVBAYTAk5PMREwDwYDVQQK
 # DAhJdGVhbSBBUzErMCkGA1UEAwwiSXRlYW0gQVMgQ2VydC1SZW5ld2FsIENvZGUg
 # U2lnbmluZzAeFw0yNjA2MDQxMTQyMTJaFw0zNjA2MDQxMTUyMTJaME0xCzAJBgNV
@@ -1261,31 +1324,31 @@ exit $exitCode
 # bSBBUyBDZXJ0LVJlbmV3YWwgQ29kZSBTaWduaW5nAhA9a+7a4tnRtULR4ioNgMJC
 # MA0GCWCGSAFlAwQCAQUAoIGEMBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJ
 # KoZIhvcNAQkDMQwGCisGAQQBgjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQB
-# gjcCARUwLwYJKoZIhvcNAQkEMSIEIM6aRXTUflbxMCrnZ2AvIui+WRSFOM/BOEgu
-# Gk1k60EeMA0GCSqGSIb3DQEBAQUABIIBgC55wFyrZ4YEi0u87k4+IgRXfCOtVCZA
-# dtsd1WbB57MdNAW0lD/iSy1e1B+jXoU3Cqtvo4J8HucnTAQly7/v2SkxGuuJBwVk
-# sy0JBqrUM5YtcrONFs23+RnkKH7CLJfwEyZf1K1zDNVtsGQSO5X5RN9BO6wGG1VA
-# IhLp9q5S8ZTK0WNsOaU8ULWd6GSzSx172t1UOicNVPrwlhi+8SVELngUkTA3n3DS
-# ayBa+WvPEJjowi2RYIoQC+HaUCMp3WfTG3iWdrBm/RIpUKzqjs1hl0YDQkjzkkKu
-# 9h+jIOr2k/Tqk2DOaGDM1Hoyyp+guqEAItlhR1Ww9eZTwUl/QH3TwBn1BahI+0oz
-# rLenKCnrzg6PCqgc8ppu51g4hNSw+LUKdU1oSsRap129+Oif7rz1+njL0q7G1X++
-# i/Q44/12ngPdNX+5UGv3OCqPG/cYOOn6h8eR2d/RN21WISnoJYZZ7G5rdH9cyxUt
-# pw5sYRt1aDhrwFgNUzxTU4+CUhjBZMgCDqGCAyYwggMiBgkqhkiG9w0BCQYxggMT
+# gjcCARUwLwYJKoZIhvcNAQkEMSIEILh6Yc7C6LciCKNpXtPqtswoUJ4vU6EjOiTn
+# V3tu1QRmMA0GCSqGSIb3DQEBAQUABIIBgK6OV/3lycCp+nsI9HHZ3CKGL5w2b5aY
+# DpQT3XJXesYpydLKxtY5ndxSCF1UXDYSB3k1ZFrvkPEn3mbBd/g5Roeqs+26UGz+
+# Q8TJB8yDdBUfkZG4hWRrDFGGbQ4yom4ixPtkjFo29c6QmrYu9SiAp7QS42Wdf71l
+# Q7Rs1GFC8qaoNhaiAgzV9xQ9/qBns3gPXm5ALQ8qWpT/EUrCHmRl24gzBfvQ/1qL
+# 301132hhV83t+UHZuvfGXUIdLMXTvuHUvYuMA/Toh9f1B5oyVkkNvxVcA1XWd/QL
+# iw31PTZOg2WGkTciv0H+gDLctZz71plAeVhGX/ZeGuaQLcD+RELWptXPpdUnujro
+# Z47IuK4Mzx62CDjzpqc2nAhzF7O8bj3dBnlNY9OoAGskDx8dRL7aqvwVxx7eXdhK
+# Urh2K6wBRAgSNwlNBsjTwMdrcf3QB2B8F8rqYnxopfBHLbZrr+F0xcneDsoPFG1I
+# oIh4xBQ7CtPA6kemhnngKP521GdXlGZyZKGCAyYwggMiBgkqhkiG9w0BCQYxggMT
 # MIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5j
 # LjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNB
 # NDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUwDQYJYIZIAWUD
 # BAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqGSIb3DQEJBTEP
-# Fw0yNjEyMTcxNTE1NTRaMC8GCSqGSIb3DQEJBDEiBCCSTes0bDebsTwQ2ik3U+fy
-# VH7jFGSOOsn/KCk9sAfzJDANBgkqhkiG9w0BAQEFAASCAgBdENLNB3cvsNpEmVSk
-# t4JMjhAY/c3mnKaz4a8HDCYAnEvorbhJoOQR67Xv1sL/2p+W2TZhwvHvBsjQkNGQ
-# xUInxkjxxef8oPKSvfSmFCR92CVB7YZ2VNstHF+KHCAeEBeEkXywXsvmruhLNFXs
-# +puHwPEu1G9Xyysa9BPqY3t53tsmS4QfUmRlFCXdF97sRfKp0n4jQPT1IsNbbRqz
-# o43w6Mi+UUelW0lGVJJnR1KHyZvj+UbBxDfAPJeNEPfRMUJczJd4hV6ypFTpQ7PQ
-# kDqJOObViP/KAL5DlzezfMHJ4EELuxn5yOaXLQkVkMA0GQIWoZ2qRKwd0bYq7meZ
-# 6hXWpuWbHgpoDDOhjnRk/TWpC51jhLvrhLbrMIRFHCMJyZv59jAhrchTM6NXjpeW
-# fo+EJnMYFOtVD8EIwFpujovt78Tg5/YAzGQsYU8UIsap9utoHupzQY+lJZxcbM31
-# O/tS6qoxzlk8iTO0JxsgYyff2NWXL/aytvfRcGte2Z5exZuzUXAYTwl/jLbM5/ud
-# mfDAlj/fqQpN7rqG7zBe/EWL/ISZChGqTTB5d6YaFifE3tYShLD3POiPw96xvAKo
-# 2EN5o8461Nm3Gn03cNEOsKW3G/iukB9rBixiym2vjC/BrosN5TaqAYXYm+a6i0Md
-# 6ZUCsNstMVMhm00sGsTr4fVn+w==
+# Fw0yNjEyMTgxMzUzMzhaMC8GCSqGSIb3DQEJBDEiBCBdonnWG1gD2K0iRT4QbRZB
+# f1WzLYZRGDgAF6h2oabqYTANBgkqhkiG9w0BAQEFAASCAgCBPWRLszBSceUSSf35
+# RTo+KumC50wH1RhqvX/9/XcutoJZGo58wRtyG4KWEhMIDe8JCgg6Eroh+02JtGdB
+# M9FrNoZYJOgRizAjEovoSTFaP4OR1L5RSM7yKgGqwvKByA/IgOn/KuBKwywH+Yxh
+# PWRcdOTROlBgnCG8kkCiHKi6IQbO78cCRTDWwH4rkVnxhbfawukG54zNeHpPHW/+
+# Yn8aO41VCXz+Yqsw4B+thHVADah0gCjnL0HDCIkcuCtKxjo1BWgSeB12DOMVB2ar
+# HsJ3eWWQzpP3ZV/8/hyO7YWJ+IjOamWdducvmUGj0uBPFiTf2uZtb5BK8wYiWYR0
+# /yFvtiEstMft6+WtLNoola89LAugjL6IEwmS1qjOPil6LnnYAo54rEDW6In8z/Xa
+# gwIemt/SJUEDaCr7cEXXJqHBzJr10PS7S0ViBeU9kzmCvgHw+HbCPY6DW7BgQqVd
+# 3otWBVL77CSe+t4QWlbMgsbeqkq8wt8lQRQkZ4S/4/UbDBHQdr8XidueOSfWADdR
+# e/fZwwOmKrWOW7YJWLCxdba003Hg+lGwPvZll6muHtDm1a9aCeqXx5iSdES7IO8d
+# Yd6Ipxrcnf4kMWDi5Uv+WdTElNbam6CSk4hOTIDyYdVH5AGNakmx+6MQE++N03aX
+# 2DzEhblDrVVBNkiV5OpU4e2CIg==
 # SIG # End signature block

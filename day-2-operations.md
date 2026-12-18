@@ -276,11 +276,12 @@ its log. Two effects to know about:
 - `Renew-Cert.ps1 -CheckOnly` only reports; it changes no permissions.
 
 The same check looks for **possible tampering** (event `1044`, from bootstrap `1244`): anything in the folder
-that is owned by an account other than SYSTEM, TrustedInstaller or a direct member of the local
-Administrators group (an administrator only through a domain group is not recognised), that gives such an
-account permissions of its own, or that denies SYSTEM or Administrators. Those items get Administrators as owner and lose their own
-permissions. Their **content is not changed**. A script is checked against the publisher's signature and
-the finding says whether it verified; any other file is flagged for you to review. A **link** (junction or
+whose owner is not SYSTEM, the Administrators group or TrustedInstaller and is not recognised as a direct
+member of the local Administrators group (membership through a domain group is not checked), that gives such
+an account permissions of its own, or that denies SYSTEM or Administrators. Those items get Administrators as
+owner and lose their own permissions. Their **content is not changed**. A script is checked against the
+publisher's signature and the finding says whether it verified; any other file is flagged for you to review.
+A **link** (junction or
 symbolic link) inside the folder is removed, the link only and not what it points at, unless an
 administrator made it: a link whose own owner is an administrator (a `log` folder moved to another volume,
 say) is kept, never followed, and noted in the run log. On the run that first protects the folder, each kept
@@ -312,9 +313,16 @@ it now, from an **elevated** PowerShell, in this order:
    ```
 
    Remove each one with `[System.IO.Directory]::Delete('<path>', $false)` (a folder link) or
-   `[System.IO.File]::Delete('<path>')` (a file link). Both remove the link only. Never use
+   `[System.IO.File]::Delete('<path>')` (a file link). Both remove the link only. If either says access is
+   denied, the link itself is probably read-only: clear that with
+   `[System.IO.File]::SetAttributes('<path>', 'Normal')`, which changes the link and not what it points at,
+   and delete it again (the nightly run does the same). Never use
    `Remove-Item -Recurse` on a link: Windows PowerShell 5.1 then deletes the contents of the target. Run the
    listing again until it shows nothing.
+
+   If the listing reports *Access is denied* (the English wording) for a folder, that folder's own
+   permissions deny Administrators, and the listing cannot see what is inside it, links included. Step 4
+   unlocks it. Then run this listing and step 3's again, before step 5.
 2. **Protect the folder** (inheritance off, SYSTEM + Administrators only). From now on nobody else can
    create anything in it:
 
@@ -363,6 +371,13 @@ it now, from an **elevated** PowerShell, in this order:
    `BUILTIN\Administrators:(OI)(CI)(F)` (names are localised). If more lines are left, the folder kept copies
    of the old rules: remove them with `icacls C:\Cert\Renewal /remove:g <name>`, or let the next run with a
    current release remove them. Step 3 should now list only the export directories.
+7. **Reset the self-update state.** If the install folder was open before you protected it by hand (or
+   before 2.15.0 closed it), delete `C:\Cert\Renewal\selfupdate-state.json` as part of the fix; the next run
+   starts from the default state. Use `Remove-Item -LiteralPath 'C:\Cert\Renewal\selfupdate-state.json' -Force`:
+   without `-Force` it fails on a read-only or hidden file. Whoever could change files in the open folder
+   could have edited it in place, and a run resets it only when the check finds the file's own owner or
+   permissions wrong (or the file is a link) or when the run itself closes the folder, so a folder already
+   closed is never reset automatically.
 
 ## Posh-ACME folder permissions (Windows)
 
@@ -440,29 +455,52 @@ and protect the folder on the following run. To do it now, from an **elevated** 
    ```
 
    Posh-ACME never creates links. Remove each one with `[System.IO.Directory]::Delete('<path>', $false)` (a
-   folder link) or `[System.IO.File]::Delete('<path>')` (a file link). Also check that the folder itself is
+   folder link) or `[System.IO.File]::Delete('<path>')` (a file link); a read-only link needs
+   `[System.IO.File]::SetAttributes('<path>', 'Normal')` first, as above. Also check that the folder itself is
    not a link: `(Get-Item -LiteralPath 'C:\ProgramData\Posh-ACME' -Force).LinkType` must be empty.
-2. **Protect the folder:**
+
+   If the listing reports *Access is denied* (the English wording) for a folder, that folder's own
+   permissions deny Administrators, and the listing cannot see what is inside it, links included. If the
+   listing shows that folder itself as a link, remove the link instead, as above: `takeown` and `icacls`
+   change what a link points at, not the link. Otherwise unlock that folder on its own, without `/T`:
+   `takeown /F "<folder>" /A`, then `icacls "<folder>" /reset`. `takeown /A` makes Administrators the owner
+   even then; `/reset` drops the folder's own permissions. Then run the listing again. Repeat until it reports no error and no link: the `/T` commands in step 3
+   follow any link they meet and change whatever it points at.
+2. **Protect the folder.** `takeown /A` comes first: it makes Administrators the owner even when the
+   folder's own permissions deny Administrators, where `icacls /setowner` is refused. `/reset` then drops
+   every rule the folder carries itself (a Deny, or a grant for the account that created it), and the last
+   command leaves exactly the two rules it grants:
 
    ```powershell
+   takeown /F C:\ProgramData\Posh-ACME /A
+   icacls C:\ProgramData\Posh-ACME /reset
    icacls C:\ProgramData\Posh-ACME /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
-   icacls C:\ProgramData\Posh-ACME /setowner *S-1-5-32-544
    ```
 
+   Run the three lines together, as one paste. Between `/reset` and the last line the folder takes its
+   permissions from `C:\ProgramData`, which lets every user create files and folders in it, and so a link.
+   Then run step 1's listing once more and remove any link it shows: it also catches one made between step 1
+   and step 2.
+
 3. **Reset everything inside it** to the folder's permissions, with Administrators as owner. Nothing in
-   this folder needs permissions of its own (unlike `C:\Cert\Renewal`), so `/T` is fine here once step 1
-   is clean:
+   this folder needs permissions of its own (unlike `C:\Cert\Renewal`), so `/T` is fine here, but only
+   once step 1 reports no error and no link:
 
    ```powershell
    icacls C:\ProgramData\Posh-ACME\* /reset /T /C
    icacls C:\ProgramData\Posh-ACME /setowner *S-1-5-32-544 /T /C
    ```
 
+   If either reports *Access is denied* (the English wording) for an item, its own permissions deny
+   Administrators. Fix that item on its own, as in step 1 (`takeown /F "<item>" /A`, then
+   `icacls "<item>" /reset`). If it is a folder, run step 1's listing again first and remove any link it now
+   shows. Then run the two commands above again, until neither reports an error.
+
 4. **Verify.** `icacls C:\ProgramData\Posh-ACME` must show exactly two lines,
-   `NT AUTHORITY\SYSTEM:(OI)(CI)(F)` and `BUILTIN\Administrators:(OI)(CI)(F)` (names are localised). Look
-   through the folder for anything Posh-ACME does not create (it writes `current-server.txt`, one folder per
-   ACME server, account folders with `acct.json`, and order folders with `order.json`, keys and
-   certificates), and tell the cert team about anything else.
+   `NT AUTHORITY\SYSTEM:(OI)(CI)(F)` and `BUILTIN\Administrators:(OI)(CI)(F)` (names are localised). If it
+   shows more, run step 2 again, then step 3. Look through the folder for anything Posh-ACME does not create
+   (it writes `current-server.txt`, one folder per ACME server, account folders with `acct.json`, and order
+   folders with `order.json`, keys and certificates), and tell the cert team about anything else.
 
 ## Where things live
 
